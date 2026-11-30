@@ -17,7 +17,8 @@ type ScriptRegistry = ();
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use log::{debug, info, warn};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use crate::companion_http::{dispatch_vec_http, CompanionHttpRequest};
 use std::io::Read;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc::Sender, RwLock};
@@ -33,6 +34,9 @@ pub(crate) const OUR_COMPANION_PACKAGE: &str = "com.github.deadknight.aaproxycom
 const COMPANION_APP_FRAGMENT_CHUNK_SIZE: usize = 4 * 1024;
 const COMPANION_APP_BINARY_REST_FRAGMENT_CHUNK_SIZE: usize = 16_120;
 const COMPANION_APP_BINARY_REST_FRAGMENT_PACE_MS: u64 = 10;
+// Request limit is for the COMPLETE encoded VEC packet, including version/opcode.
+// This is a conservative initial limit, not a proven phone -> HU capacity.
+const VEC_REST_REQUEST_MAX_BYTES: usize = COMPANION_APP_BINARY_REST_FRAGMENT_CHUNK_SIZE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VecChannelState {
@@ -310,6 +314,12 @@ struct VecRestCall {
     path: String,
     #[serde(default)]
     body: String,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    body_base64: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -421,15 +431,20 @@ pub(crate) async fn handle_vendor_channel_packet(
     ctx: &mut ModifyContext,
     runtime: VecTopicEventRuntime,
 ) -> Result<PacketAction> {
+    // Incoming reassembly is not implemented. Drop fragmented requests rather than
+    // accidentally parsing a continuation as a fresh REST opcode. Outbound fragmentation is unchanged.
+    if pkt.flags & (FRAME_TYPE_FIRST | FRAME_TYPE_LAST) != (FRAME_TYPE_FIRST | FRAME_TYPE_LAST) {
+        warn!("Dropping unsupported fragmented inbound VEC packet channel={:#04x}", pkt.channel);
+        return Ok(PacketAction::Drop);
+    }
     let state = ctx.vendor_channel_states.get(&pkt.channel).copied();
 
     debug!(
-        "VEC app packet channel={:#04x} state={:?} flags={:#04x} len={} payload={:02X?}",
+        "VEC app packet channel={:#04x} state={:?} flags={:#04x} len={}",
         pkt.channel,
         state,
         pkt.flags,
-        pkt.payload.len(),
-        pkt.payload
+        pkt.payload.len()
     );
 
     if pkt.payload.len() < 2 {
@@ -474,6 +489,14 @@ pub(crate) async fn handle_vendor_channel_packet(
                 "input_channel": ctx.input_channel,
                 "nav_channel": ctx.nav_channel,
                 "audio_channels": &ctx.audio_channels,
+                "vec_rest_capabilities": {
+                    "version": 2,
+                    "client_request_id": true,
+                    "binary_request": true,
+                    "headers": true,
+                    "extended_methods": true,
+                    "max_request_bytes": VEC_REST_REQUEST_MAX_BYTES,
+                },
             })
             .to_string();
 
@@ -659,7 +682,7 @@ pub(crate) async fn handle_vendor_channel_packet(
             let rest_call: VecRestCall = match serde_json::from_str(&body_str) {
                 Ok(v) => v,
                 Err(e) => {
-                    warn!("Invalid VEC REST call JSON: {}; body={}", e, body_str);
+                    warn!("Invalid VEC REST call JSON: {}", e);
                     *pkt = build_error_reply(
                         pkt.channel,
                         format!("Invalid VEC REST call JSON: {}", e),
@@ -707,7 +730,7 @@ pub(crate) async fn handle_vendor_channel_packet(
             let rest_call: VecRestCall = match serde_json::from_str(&body_str) {
                 Ok(v) => v,
                 Err(e) => {
-                    warn!("Invalid VEC REST call JSON: {}; body={}", e, body_str);
+                    warn!("Invalid VEC REST call JSON: {}", e);
                     *pkt = build_error_reply(
                         pkt.channel,
                         format!("Invalid VEC REST call JSON: {}", e),
@@ -728,12 +751,31 @@ pub(crate) async fn handle_vendor_channel_packet(
             };
 
             let channel = pkt.channel;
-            let request_id = uuid::Uuid::new_v4().to_string();
+            // Legacy clients omit request_id and retain server-assigned UUIDs.
+            // v2 clients provide an ID BEFORE transmission so early RESULTs can be correlated.
+            let v2 = rest_call.request_id.is_some();
+            let request_id = match rest_call.request_id.as_deref() {
+                Some(id) if valid_vec_request_id(id) => id.to_owned(),
+                Some(_) => {
+                    *pkt = build_error_reply(channel, "invalid VEC request ID");
+                    return Ok(PacketAction::SendBack);
+                }
+                None => uuid::Uuid::new_v4().to_string(),
+            };
+            if v2 && pkt.payload.len() > VEC_REST_REQUEST_MAX_BYTES {
+                let payload = serde_json::json!({"request_id": request_id, "status": 0});
+                *pkt = build_vendor_app_reply(channel, COMPANION_OP_REST_CALL_REPLY, payload.to_string().into_bytes());
+                return Ok(PacketAction::SendBack);
+            }
             let request_id_for_task = request_id.clone();
 
             tokio::spawn(async move {
                 let result_call = match tokio::task::spawn_blocking(move || {
-                    rest_call_blocking(rest_call.method, rest_call.path, rest_call.body, false)
+                    if v2 {
+                        rest_call_v2(rest_call)
+                    } else {
+                        rest_call_blocking(rest_call.method, rest_call.path, rest_call.body, false)
+                    }
                 })
                 .await
                 {
@@ -837,13 +879,112 @@ pub(crate) async fn handle_vendor_channel_packet(
         }
         _ => {
             warn!(
-                "VEC unknown app opcode={:#04x} channel={:#04x} payload={:02X?}",
-                opcode, pkt.channel, body
+                "VEC unknown app opcode={:#04x} channel={:#04x} payload_len={}",
+                opcode, pkt.channel, body.len()
             );
 
             *pkt = build_error_reply(pkt.channel, format!("unknown opcode 0x{:02x}", opcode));
             Ok(PacketAction::SendBack)
         }
+    }
+}
+
+fn valid_vec_request_id(id: &str) -> bool {
+    id.len() == 36 && uuid::Uuid::parse_str(id).map(|u| u.to_string() == id).unwrap_or(false)
+}
+
+fn vec_http_error(status: u16, error: &str) -> String {
+    serde_json::json!({"ok": false, "status": status, "error": error}).to_string()
+}
+
+fn valid_vec_header(name: &str, value: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        && !value.bytes().any(|b| b < 32 && b != b'\t' || b == 127)
+}
+
+fn rest_call_v2(req: VecRestCall) -> String {
+    // Only origin-form paths targeting the existing local REST service (:80).
+    if !req.path.starts_with('/') || req.path.starts_with("//") || req.path.contains('\\')
+        || req.path.contains('#') || req.path.bytes().any(|b| b <= 32 || b == 127) {
+        return vec_http_error(400, "invalid local REST path");
+    }
+    if !matches!(req.method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") {
+        return vec_http_error(405, "unsupported method");
+    }
+    if req.body_base64.is_some() && !req.body.is_empty() {
+        return vec_http_error(400, "ambiguous REST body");
+    }
+    if req.headers.iter().any(|(k, v)| !valid_vec_header(k, v)) {
+        return vec_http_error(400, "invalid REST header");
+    }
+    let connection_headers: HashSet<String> = req.headers.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(',').map(|s| s.trim().to_ascii_lowercase()))
+        .collect();
+    let mut headers: BTreeMap<String, String> = req.headers.into_iter().filter(|(k, _)| {
+        let lower = k.to_ascii_lowercase();
+        !matches!(lower.as_str(), "host" | "connection" | "content-length" | "transfer-encoding" | "upgrade" | "keep-alive" | "proxy-connection" | "proxy-authorization" | "proxy-authenticate" | "te" | "trailer" | "expect" | "x-aaproxy-no-vec" | "x-aaproxy-local-not-forwarded")
+            && !connection_headers.contains(&lower)
+    }).collect();
+    if !headers.keys().any(|k| k.eq_ignore_ascii_case("accept-encoding")) {
+        headers.insert("Accept-Encoding".to_owned(), "identity".to_owned());
+    }
+    let response = dispatch_vec_http(CompanionHttpRequest {
+        method: req.method,
+        path: req.path,
+        headers,
+        body_base64: req.body_base64.or_else(|| if req.body.is_empty() { None } else { Some(BASE64_STANDARD.encode(req.body.as_bytes())) }),
+    });
+    let bytes = match BASE64_STANDARD.decode(&response.body_base64) {
+        Ok(bytes) => bytes,
+        Err(_) => return vec_http_error(500, "invalid dispatcher response"),
+    };
+    let mut out = serde_json::json!({
+        "ok": response.ok,
+        "status": response.status,
+        "headers": response.headers,
+    });
+    if let Some(error) = response.error {
+        out["error"] = serde_json::Value::String(error);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => out["body"] = serde_json::Value::String(text),
+        Err(err) => {
+            out["body_base64"] = serde_json::Value::String(BASE64_STANDARD.encode(err.into_bytes()));
+            out["body_encoding"] = serde_json::Value::String("base64".to_owned());
+        }
+    }
+    out.to_string()
+}
+
+#[cfg(test)]
+mod vec_rest_v2_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_request_remains_parseable() {
+        let req: VecRestCall = serde_json::from_str(r#"{"method":"GET","path":"/overlay?display=aux"}"#).unwrap();
+        assert!(req.request_id.is_none());
+        assert_eq!(req.path, "/overlay?display=aux");
+    }
+
+    #[test]
+    fn v2_request_has_exact_body_and_headers() {
+        let req: VecRestCall = serde_json::from_str(r#"{"method":"PUT","path":"/overlay?display=aux","request_id":"00000000-0000-4000-8000-000000000000","headers":{"Content-Type":"application/octet-stream"},"body_base64":"AP+A"}"#).unwrap();
+        assert!(valid_vec_request_id(req.request_id.as_deref().unwrap()));
+        assert_eq!(BASE64_STANDARD.decode(req.body_base64.unwrap()).unwrap(), vec![0,255,128]);
+        assert_eq!(req.headers["Content-Type"], "application/octet-stream");
+    }
+
+    #[test]
+    fn invalid_targets_and_headers_rejected_before_http() {
+        for path in ["//remote", "http://remote/", "/x#fragment", "/x\\y", "/x y"] {
+            let req: VecRestCall = serde_json::from_value(serde_json::json!({"method":"GET","path":path})).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&rest_call_v2(req)).unwrap();
+            assert_eq!(response["status"].as_u64(), Some(400));
+        }
+        assert!(!valid_vec_header("bad name", "ok"));
+        assert!(!valid_vec_header("X-Test", "a\r\nb"));
     }
 }
 

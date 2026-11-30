@@ -37,6 +37,20 @@ impl CompanionHttpResponse {
 }
 
 pub fn dispatch_companion_http(req: CompanionHttpRequest) -> CompanionHttpResponse {
+    dispatch_with_agent(req, None)
+}
+
+/// VEC REST v2 must not follow redirects or retry via a different HTTP service.
+/// The legacy Bluetooth entry point retains its existing agent behavior.
+pub(crate) fn dispatch_vec_http(req: CompanionHttpRequest) -> CompanionHttpResponse {
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(12))
+        .build();
+    dispatch_with_agent(req, Some(&agent))
+}
+
+fn dispatch_with_agent(req: CompanionHttpRequest, agent: Option<&ureq::Agent>) -> CompanionHttpResponse {
     let path = req.path.trim();
     if !path.starts_with('/') {
         return CompanionHttpResponse::error(400, "path must start with '/'");
@@ -54,7 +68,10 @@ pub fn dispatch_companion_http(req: CompanionHttpRequest) -> CompanionHttpRespon
 
     let method = req.method.trim().to_ascii_uppercase();
     let url = format!("http://127.0.0.1{}", path);
-    let mut request = ureq::request(method.as_str(), &url);
+    let mut request = match agent {
+        Some(agent) => agent.request(method.as_str(), &url),
+        None => ureq::request(method.as_str(), &url),
+    };
 
     for (name, value) in req.headers {
         let lower = name.to_ascii_lowercase();
