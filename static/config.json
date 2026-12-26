@@ -768,6 +768,15 @@
             "hdmi_output_display": {
               "typ": "string",
               "description": "Display to scan out: `main` (default), `cluster`, `aux`, or an injected display profile id such as `aux-1`."
+            },
+            "hdmi_output_rotation": {
+              "typ": "number",
+              "enum": [0, 90, 180, 270],
+              "description": "Clockwise HDMI scanout rotation in degrees. Default: 0."
+            },
+            "hdmi_output_scaling": {
+              "typ": "boolean",
+              "description": "Scale decoded video to the HDMI mode. Set false for 1:1 pixels when the injected and HDMI resolutions match. Default: true."
             }
           }
         },

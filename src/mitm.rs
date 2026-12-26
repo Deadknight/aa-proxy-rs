@@ -3994,6 +3994,8 @@ pub async fn pkt_modify_hook(
                 cfg.hdmi_output_enabled,
                 &cfg.hdmi_output_device,
                 &cfg.hdmi_output_display,
+                cfg.hdmi_output_rotation,
+                cfg.hdmi_output_scaling,
                 cfg.overlay_hw_accel,
                 &cfg.overlay_v4l2_decoder,
                 &cfg.overlay_v4l2_encoder,

@@ -99,6 +99,10 @@ where
     }
 }
 
+fn default_hdmi_output_scaling() -> bool {
+    true
+}
+
 fn default_overlay_font_path() -> PathBuf {
     PathBuf::new()
 }
@@ -736,6 +740,12 @@ pub struct AppConfig {
     pub hdmi_output_device: PathBuf,
     /// Display selected for HDMI output: `main`, `cluster`, `aux`, or an injected display id.
     pub hdmi_output_display: String,
+    /// Clockwise HDMI output rotation in degrees: `0`, `90`, `180`, or `270`.
+    #[serde(default)]
+    pub hdmi_output_rotation: u16,
+    /// Scale the decoded frame to the HDMI mode. Disable for 1:1 output when resolutions match.
+    #[serde(default = "default_hdmi_output_scaling")]
+    pub hdmi_output_scaling: bool,
     pub stats_interval: u16,
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub udc: Option<String>,
@@ -1291,6 +1301,8 @@ impl Default for AppConfig {
             hdmi_output_enabled: false,
             hdmi_output_device: DEFAULT_HDMI_DRM_DEVICE.into(),
             hdmi_output_display: "main".to_string(),
+            hdmi_output_rotation: 0,
+            hdmi_output_scaling: true,
             stats_interval: 0,
             udc: None,
             usb_stick: None,
@@ -1767,6 +1779,8 @@ impl AppConfig {
         doc["hdmi_output_enabled"] = value(self.hdmi_output_enabled);
         doc["hdmi_output_device"] = value(self.hdmi_output_device.display().to_string());
         doc["hdmi_output_display"] = value(self.hdmi_output_display.trim().to_string());
+        doc["hdmi_output_rotation"] = value(self.hdmi_output_rotation as i64);
+        doc["hdmi_output_scaling"] = value(self.hdmi_output_scaling);
         doc["stats_interval"] = value(self.stats_interval as i64);
         if let Some(udc) = &self.udc {
             doc["udc"] = value(udc);

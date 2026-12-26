@@ -1583,6 +1583,8 @@ pub fn register_hdmi_output_from_sdr(
     enabled: bool,
     device: &Path,
     display_selector: &str,
+    rotation: u16,
+    scaling: bool,
     hw_accel: crate::config::OverlayHwAccel,
     v4l2_decoder: &str,
     v4l2_encoder: &str,
@@ -1630,7 +1632,7 @@ pub fn register_hdmi_output_from_sdr(
         );
         return;
     }
-    if !crate::drm_output::configure(device, channels.iter().copied()) {
+    if !crate::drm_output::configure(device, channels.iter().copied(), rotation, scaling) {
         return;
     }
     if SESSION_OVERLAY_ENABLED.load(Ordering::Acquire) {

@@ -17,13 +17,15 @@ const DRM_MODE_CONNECTED: u32 = 1;
 const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 const DRM_IOCTL_MODE_GETRESOURCES: libc::c_ulong = 0xc04064a0;
 const DRM_IOCTL_MODE_SETCRTC: libc::c_ulong = 0xc06864a2;
-const DRM_IOCTL_MODE_GETENCODER: libc::c_ulong = 0xc01864a6;
+const DRM_IOCTL_MODE_GETENCODER: libc::c_ulong = 0xc01464a6;
 const DRM_IOCTL_MODE_GETCONNECTOR: libc::c_ulong = 0xc05064a7;
 const DRM_IOCTL_MODE_ADDFB: libc::c_ulong = 0xc01c64ae;
 const DRM_IOCTL_MODE_RMFB: libc::c_ulong = 0xc00464af;
 const DRM_IOCTL_MODE_CREATE_DUMB: libc::c_ulong = 0xc02064b2;
 const DRM_IOCTL_MODE_MAP_DUMB: libc::c_ulong = 0xc01064b3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: libc::c_ulong = 0xc00464b4;
+const DRM_IOCTL_MODE_PAGE_FLIP: libc::c_ulong = 0xc01864b0;
+const DRM_MODE_PAGE_FLIP_EVENT: u32 = 1;
 
 #[repr(C)]
 #[derive(Default)]
@@ -45,21 +47,21 @@ struct CardResources {
 #[repr(C)]
 #[derive(Default)]
 struct Connector {
-    connector_id: u32,
+    encoders_ptr: u64,
+    modes_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_modes: u32,
+    count_props: u32,
+    count_encoders: u32,
     encoder_id: u32,
+    connector_id: u32,
     connector_type: u32,
     connector_type_id: u32,
     connection: u32,
     mm_width: u32,
     mm_height: u32,
     subpixel: u32,
-    count_modes: u32,
-    count_props: u32,
-    count_encoders: u32,
-    modes_ptr: u64,
-    props_ptr: u64,
-    prop_values_ptr: u64,
-    encoders_ptr: u64,
 }
 
 #[repr(C)]
@@ -95,12 +97,13 @@ struct ModeInfo {
 #[repr(C)]
 #[derive(Default)]
 struct SetCrtc {
+    connectors_ptr: u64,
+    count_connectors: u32,
     crtc_id: u32,
     buffer_id: u32,
     x: u32,
     y: u32,
-    count_connectors: u32,
-    connectors_ptr: u64,
+    gamma_size: u32,
     mode_valid: u32,
     mode: ModeInfo,
 }
@@ -108,13 +111,13 @@ struct SetCrtc {
 #[repr(C)]
 #[derive(Default)]
 struct AddFb {
+    fb_id: u32,
     width: u32,
     height: u32,
     pitch: u32,
     bpp: u32,
     depth: u32,
     handle: u32,
-    fb_id: u32,
 }
 
 #[repr(C)]
@@ -136,24 +139,122 @@ struct MapDumb {
     offset: u64,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct PageFlip {
+    crtc_id: u32,
+    fb_id: u32,
+    flags: u32,
+    reserved: u32,
+    user_data: u64,
+}
+
 #[derive(Debug)]
-struct DrmDevice {
-    file: File,
+struct ScanoutBuffer {
     map: *mut u8,
     map_len: usize,
     fb_id: u32,
     handle: u32,
-    width: usize,
-    height: usize,
     pitch: usize,
 }
 
-// The mapped dumb buffer is owned by this process and only touched by the pipeline worker.
+#[derive(Debug)]
+struct DrmDevice {
+    file: File,
+    front: ScanoutBuffer,
+    back: ScanoutBuffer,
+    active_front: bool,
+    crtc_id: u32,
+    width: usize,
+    height: usize,
+    pitch: usize,
+    rotation: u16,
+    scaling: bool,
+}
+
+fn create_scanout_buffer(
+    fd: libc::c_int,
+    width: usize,
+    height: usize,
+) -> std::io::Result<ScanoutBuffer> {
+    let mut dumb = DumbBuffer {
+        width: width as u32,
+        height: height as u32,
+        bpp: 32,
+        ..DumbBuffer::default()
+    };
+    ioctl_fd(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut dumb)
+        .map_err(|err| drm_error("CREATE_DUMB", err))?;
+
+    let mut fb = AddFb {
+        width: dumb.width,
+        height: dumb.height,
+        pitch: dumb.pitch,
+        bpp: 32,
+        depth: 24,
+        handle: dumb.handle,
+        ..AddFb::default()
+    };
+    if let Err(err) = ioctl_fd(fd, DRM_IOCTL_MODE_ADDFB, &mut fb) {
+        let _ = ioctl_fd(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dumb);
+        return Err(drm_error("ADDFB", err));
+    }
+
+    let mut map_req = MapDumb {
+        handle: dumb.handle,
+        ..MapDumb::default()
+    };
+    if let Err(err) = ioctl_fd(fd, DRM_IOCTL_MODE_MAP_DUMB, &mut map_req) {
+        let _ = ioctl_fd(fd, DRM_IOCTL_MODE_RMFB, &mut fb.fb_id);
+        let _ = ioctl_fd(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dumb);
+        return Err(drm_error("MAP_DUMB", err));
+    }
+
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            dumb.size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            map_req.offset as libc::off_t,
+        )
+    };
+    if map == libc::MAP_FAILED {
+        let _ = ioctl_fd(fd, DRM_IOCTL_MODE_RMFB, &mut fb.fb_id);
+        let _ = ioctl_fd(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dumb);
+        return Err(drm_error(
+            &format!("mmap(size={}, offset={})", dumb.size, map_req.offset),
+            std::io::Error::last_os_error(),
+        ));
+    }
+
+    Ok(ScanoutBuffer {
+        map: map.cast(),
+        map_len: dumb.size as usize,
+        fb_id: fb.fb_id,
+        handle: dumb.handle,
+        pitch: dumb.pitch as usize,
+    })
+}
+
+fn destroy_scanout_buffer(fd: libc::c_int, buffer: &ScanoutBuffer) {
+    unsafe { libc::munmap(buffer.map.cast(), buffer.map_len) };
+    let mut fb_id = buffer.fb_id;
+    let _ = ioctl_fd(fd, DRM_IOCTL_MODE_RMFB, &mut fb_id);
+    let mut dumb = DumbBuffer {
+        handle: buffer.handle,
+        ..DumbBuffer::default()
+    };
+    let _ = ioctl_fd(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dumb);
+}
+
+// The mapped dumb buffers are owned by this process and only touched by the pipeline worker.
 unsafe impl Send for DrmDevice {}
 unsafe impl Sync for DrmDevice {}
 
 impl DrmDevice {
-    fn open(path: &Path) -> std::io::Result<Self> {
+    fn open(path: &Path, rotation: u16, scaling: bool) -> std::io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -162,30 +263,57 @@ impl DrmDevice {
         let fd = file.as_raw_fd();
 
         let mut res = CardResources::default();
-        ioctl_fd(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res)?;
-        let mut connectors = vec![0u32; res.count_connectors as usize];
+        ioctl_fd(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res)
+            .map_err(|err| drm_error("GETRESOURCES(counts)", err))?;
+        let mut fbs = vec![0u32; res.count_fbs as usize];
         let mut crtcs = vec![0u32; res.count_crtcs as usize];
-        res.connector_id_ptr = connectors.as_mut_ptr() as u64;
+        let mut connectors = vec![0u32; res.count_connectors as usize];
+        let mut encoders = vec![0u32; res.count_encoders as usize];
+        res.fb_id_ptr = fbs.as_mut_ptr() as u64;
         res.crtc_id_ptr = crtcs.as_mut_ptr() as u64;
-        ioctl_fd(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res)?;
-
+        res.connector_id_ptr = connectors.as_mut_ptr() as u64;
+        res.encoder_id_ptr = encoders.as_mut_ptr() as u64;
+        ioctl_fd(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res)
+            .map_err(|err| drm_error("GETRESOURCES(data)", err))?;
         let mut selected = None;
         for connector_id in connectors.iter().copied() {
+            if connector_id == 0 {
+                continue;
+            }
             let mut conn = Connector {
                 connector_id,
                 ..Connector::default()
             };
-            ioctl_fd(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn)?;
+            if let Err(err) = ioctl_fd(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn) {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(drm_error(&format!("GETCONNECTOR(id={connector_id})"), err));
+            }
             if conn.connection != DRM_MODE_CONNECTED || conn.count_modes == 0 {
                 continue;
             }
             let mut modes = vec![ModeInfo::default(); conn.count_modes as usize];
+            let mut props = vec![0u32; conn.count_props as usize];
+            let mut prop_values = vec![0u64; conn.count_props as usize];
+            let mut encoder_ids = vec![0u32; conn.count_encoders as usize];
             conn.modes_ptr = modes.as_mut_ptr() as u64;
-            ioctl_fd(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn)?;
+            conn.props_ptr = props.as_mut_ptr() as u64;
+            conn.prop_values_ptr = prop_values.as_mut_ptr() as u64;
+            conn.encoders_ptr = encoder_ids.as_mut_ptr() as u64;
+            ioctl_fd(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn)
+                .map_err(|err| drm_error(&format!("GETCONNECTOR(id={connector_id})"), err))?;
             let mode = modes
                 .iter()
                 .find(|m| m.type_ & DRM_MODE_TYPE_PREFERRED != 0)
                 .copied()
+                .or_else(|| {
+                    modes
+                        .iter()
+                        .filter(|m| m.hdisplay >= m.vdisplay)
+                        .max_by_key(|m| u32::from(m.hdisplay) * u32::from(m.vdisplay))
+                        .copied()
+                })
                 .unwrap_or(modes[0]);
             let mut crtc_id = 0;
             if conn.encoder_id != 0 {
@@ -218,53 +346,17 @@ impl DrmDevice {
         let width = mode.hdisplay as usize;
         let height = mode.vdisplay as usize;
 
-        let mut dumb = DumbBuffer {
-            width: width as u32,
-            height: height as u32,
-            bpp: 32,
-            ..DumbBuffer::default()
+        let front = create_scanout_buffer(fd, width, height)?;
+        let back = match create_scanout_buffer(fd, width, height) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                destroy_scanout_buffer(fd, &front);
+                return Err(err);
+            }
         };
-        ioctl_fd(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut dumb)?;
-        let mut fb = AddFb {
-            width: dumb.width,
-            height: dumb.height,
-            pitch: dumb.pitch,
-            bpp: 32,
-            depth: 24,
-            handle: dumb.handle,
-            ..AddFb::default()
-        };
-        if let Err(err) = ioctl_fd(fd, DRM_IOCTL_MODE_ADDFB, &mut fb) {
-            let _ = ioctl_fd(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dumb);
-            return Err(err);
-        }
-        let mut map_req = MapDumb {
-            handle: dumb.handle,
-            ..MapDumb::default()
-        };
-        if let Err(err) = ioctl_fd(fd, DRM_IOCTL_MODE_MAP_DUMB, &mut map_req) {
-            let _ = ioctl_fd(fd, DRM_IOCTL_MODE_RMFB, &mut fb.fb_id);
-            let _ = ioctl_fd(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dumb);
-            return Err(err);
-        }
-        let map = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                dumb.size as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                map_req.offset as libc::off_t,
-            )
-        };
-        if map == libc::MAP_FAILED {
-            let _ = ioctl_fd(fd, DRM_IOCTL_MODE_RMFB, &mut fb.fb_id);
-            let _ = ioctl_fd(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dumb);
-            return Err(std::io::Error::last_os_error());
-        }
         let mut set = SetCrtc {
             crtc_id,
-            buffer_id: fb.fb_id,
+            buffer_id: front.fb_id,
             count_connectors: 1,
             connectors_ptr: (&connector_id as *const u32) as u64,
             mode_valid: 1,
@@ -272,21 +364,23 @@ impl DrmDevice {
             ..SetCrtc::default()
         };
         if let Err(err) = ioctl_fd(fd, DRM_IOCTL_MODE_SETCRTC, &mut set) {
-            unsafe { libc::munmap(map, dumb.size as usize) };
-            let _ = ioctl_fd(fd, DRM_IOCTL_MODE_RMFB, &mut fb.fb_id);
-            let _ = ioctl_fd(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dumb);
-            return Err(err);
+            destroy_scanout_buffer(fd, &back);
+            destroy_scanout_buffer(fd, &front);
+            return Err(drm_error("SETCRTC", err));
         }
+        let pitch = front.pitch;
 
         Ok(Self {
             file,
-            map: map.cast(),
-            map_len: dumb.size as usize,
-            fb_id: fb.fb_id,
-            handle: dumb.handle,
+            front,
+            back,
+            active_front: true,
+            crtc_id,
             width,
             height,
-            pitch: dumb.pitch as usize,
+            pitch,
+            rotation,
+            scaling,
         })
     }
 
@@ -296,40 +390,113 @@ impl DrmDevice {
         if src_w == 0 || src_h == 0 {
             return;
         }
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.map, self.map_len) };
         let y_stride = src_w;
         let uv_stride = src_w / 2;
-        for y in 0..self.height {
-            let sy = y * src_h / self.height;
-            let dst_row = y * self.pitch;
-            for x in 0..self.width {
-                let sx = x * src_w / self.width;
-                let yy = frame.y[sy * y_stride + sx] as i32;
-                let uu = frame.u[(sy / 2) * uv_stride + sx / 2] as i32 - 128;
-                let vv = frame.v[(sy / 2) * uv_stride + sx / 2] as i32 - 128;
-                let c = yy - 16;
-                let r = ((298 * c + 409 * vv + 128) >> 8).clamp(0, 255) as u8;
-                let g = ((298 * c - 100 * uu - 208 * vv + 128) >> 8).clamp(0, 255) as u8;
-                let b = ((298 * c + 516 * uu + 128) >> 8).clamp(0, 255) as u8;
-                let off = dst_row + x * 4;
-                dst[off..off + 4].copy_from_slice(&[b, g, r, 0xff]);
+        let rotated_width = if matches!(self.rotation, 90 | 270) {
+            src_h
+        } else {
+            src_w
+        };
+        let rotated_height = if matches!(self.rotation, 90 | 270) {
+            src_w
+        } else {
+            src_h
+        };
+        let rotation = self.rotation;
+        let scaling = self.scaling;
+        let width = self.width;
+        let height = self.height;
+        let pitch = self.pitch;
+        let target_fb_id = {
+            let target = if self.active_front {
+                &mut self.back
+            } else {
+                &mut self.front
+            };
+            let dst = unsafe { std::slice::from_raw_parts_mut(target.map, target.map_len) };
+            for y in 0..height {
+                let dst_row = y * pitch;
+                for x in 0..width {
+                    let coords = if !scaling && (x >= rotated_width || y >= rotated_height) {
+                        None
+                    } else if scaling {
+                        Some(match rotation {
+                            90 => (y * src_w / height, src_h - 1 - x * src_h / width),
+                            180 => (
+                                src_w - 1 - x * src_w / width,
+                                src_h - 1 - y * src_h / height,
+                            ),
+                            270 => (src_w - 1 - y * src_w / height, x * src_h / width),
+                            _ => (x * src_w / width, y * src_h / height),
+                        })
+                    } else {
+                        Some(match rotation {
+                            90 => (y, src_h - 1 - x),
+                            180 => (src_w - 1 - x, src_h - 1 - y),
+                            270 => (src_w - 1 - y, x),
+                            _ => (x, y),
+                        })
+                    };
+                    let off = dst_row + x * 4;
+                    let pixel = if let Some((sx, sy)) = coords {
+                        let yy = frame.y[sy * y_stride + sx] as i32;
+                        let uu = frame.u[(sy / 2) * uv_stride + sx / 2] as i32 - 128;
+                        let vv = frame.v[(sy / 2) * uv_stride + sx / 2] as i32 - 128;
+                        let c = yy - 16;
+                        let r = ((298 * c + 409 * vv + 128) >> 8).clamp(0, 255) as u8;
+                        let g = ((298 * c - 100 * uu - 208 * vv + 128) >> 8).clamp(0, 255) as u8;
+                        let b = ((298 * c + 516 * uu + 128) >> 8).clamp(0, 255) as u8;
+                        [b, g, r, 0xff]
+                    } else {
+                        [0, 0, 0, 0xff]
+                    };
+                    dst[off..off + 4].copy_from_slice(&pixel);
+                }
             }
+            target.fb_id
+        };
+
+        let mut flip = PageFlip {
+            crtc_id: self.crtc_id,
+            fb_id: target_fb_id,
+            flags: DRM_MODE_PAGE_FLIP_EVENT,
+            ..PageFlip::default()
+        };
+        if ioctl_fd(self.file.as_raw_fd(), DRM_IOCTL_MODE_PAGE_FLIP, &mut flip).is_err() {
+            let mut set = SetCrtc {
+                crtc_id: self.crtc_id,
+                buffer_id: target_fb_id,
+                ..SetCrtc::default()
+            };
+            if ioctl_fd(self.file.as_raw_fd(), DRM_IOCTL_MODE_SETCRTC, &mut set).is_ok() {
+                self.active_front = !self.active_front;
+            }
+            return;
+        }
+        let mut event = [0u8; 32];
+        let read = unsafe {
+            libc::read(
+                self.file.as_raw_fd(),
+                event.as_mut_ptr().cast(),
+                event.len(),
+            )
+        };
+        if read >= 8 {
+            self.active_front = !self.active_front;
         }
     }
 }
 
 impl Drop for DrmDevice {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.map.cast(), self.map_len) };
         let fd = self.file.as_raw_fd();
-        let mut fb = self.fb_id;
-        let _ = ioctl_fd(fd, DRM_IOCTL_MODE_RMFB, &mut fb);
-        let mut dumb = DumbBuffer {
-            handle: self.handle,
-            ..DumbBuffer::default()
-        };
-        let _ = ioctl_fd(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dumb);
+        destroy_scanout_buffer(fd, &self.back);
+        destroy_scanout_buffer(fd, &self.front);
     }
+}
+
+fn drm_error(stage: &str, err: std::io::Error) -> std::io::Error {
+    std::io::Error::new(err.kind(), format!("{stage}: {err}"))
 }
 
 fn ioctl_fd<T>(fd: RawFd, request: libc::c_ulong, data: &mut T) -> std::io::Result<()> {
@@ -345,8 +512,20 @@ static DEVICE: LazyLock<Mutex<Option<DrmDevice>>> = LazyLock::new(|| Mutex::new(
 static DEVICE_PATH: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
 static CHANNELS: LazyLock<Mutex<HashSet<u8>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-pub fn configure(path: &Path, channels: impl IntoIterator<Item = u8>) -> bool {
+pub fn configure(
+    path: &Path,
+    channels: impl IntoIterator<Item = u8>,
+    rotation: u16,
+    scaling: bool,
+) -> bool {
     let channels: HashSet<u8> = channels.into_iter().collect();
+    let rotation = match rotation {
+        0 | 90 | 180 | 270 => rotation,
+        invalid => {
+            warn!("<yellow>HDMI DRM/KMS:</> unsupported rotation {invalid}; using 0 degrees");
+            0
+        }
+    };
     if let Ok(mut guard) = CHANNELS.lock() {
         *guard = channels;
     }
@@ -358,16 +537,21 @@ pub fn configure(path: &Path, channels: impl IntoIterator<Item = u8>) -> bool {
         let same_path = DEVICE_PATH.lock().ok().and_then(|current| current.clone())
             == Some(requested_path.clone());
         if same_path {
+            if let Some(dev) = device.as_mut() {
+                dev.rotation = rotation;
+                dev.scaling = scaling;
+            }
             return true;
         }
         *device = None;
     }
-    match DrmDevice::open(path) {
+    match DrmDevice::open(path, rotation, scaling) {
         Ok(dev) => {
             info!(
-                "<green>HDMI DRM/KMS:</> {}x{} on {}",
+                "<green>HDMI DRM/KMS:</> {}x{} rotation={} on {}",
                 dev.width,
                 dev.height,
+                dev.rotation,
                 path.display()
             );
             *device = Some(dev);
