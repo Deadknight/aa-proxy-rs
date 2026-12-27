@@ -444,7 +444,7 @@ fn render_field(key: &str, val: &ConfigValue, html: &mut String) {
         "select" => render_single_select(key, val.typ.as_str(), val.values.as_deref()),
         "boolean" => format!(r#"<input type="checkbox" role="switch" id="{key}" />"#),
         t if has_options => render_single_select(key, t, val.values.as_deref()),
-        "integer" => format!(r#"<input type="number" id="{key}" />"#),
+        "integer" | "number" => format!(r#"<input type="number" id="{key}" />"#),
         "float" => format!(r#"<input type="number" step="any" id="{key}" />"#),
         "string" => format!(r#"<input type="text" id="{key}" />"#),
         _ => format!(r#"<input type="text" id="{key}" />"#),
@@ -3328,6 +3328,25 @@ mod tests {
         assert_eq!(saved_margins["right"], 4);
 
         let _ = std::fs::remove_file(&cfg_snapshot.sdr_ui_override_file);
+    }
+
+    #[test]
+    fn config_number_fields_render_as_numeric_inputs() {
+        let mut section = ConfigValues {
+            title: "HDMI".to_string(),
+            ..ConfigValues::default()
+        };
+        section.values.insert(
+            "hdmi_output_crop_x".to_string(),
+            ConfigValue {
+                typ: "number".to_string(),
+                ..ConfigValue::default()
+            },
+        );
+        let html = render_config_values(&ConfigJson {
+            titles: vec![section],
+        });
+        assert!(html.contains(r#"<input type="number" id="hdmi_output_crop_x" />"#));
     }
 
     #[test]

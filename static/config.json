@@ -777,6 +777,31 @@
             "hdmi_output_scaling": {
               "typ": "boolean",
               "description": "Scale decoded video to the HDMI mode. Set false for 1:1 pixels when the injected and HDMI resolutions match. Default: true."
+            },
+            "hdmi_output_crop_enabled": {
+              "typ": "boolean",
+              "description": "Enable HDMI crop. With all crop x/y/w/h values at zero, protocol margins are removed and the remaining source is center-cropped to the HDMI aspect ratio. Default: false."
+            },
+            "hdmi_output_crop_mode": {
+              "typ": "string",
+              "values": ["percent", "pixel"],
+              "description": "Interpret hdmi_output_crop_x/y/w/h as percentages of the decoded frame or exact decoded-frame pixels. Default: percent."
+            },
+            "hdmi_output_crop_x": {
+              "typ": "number",
+              "description": "Crop X offset. Percent mode uses 0-100% of source width; pixel mode uses decoded-frame pixels. Default: 0."
+            },
+            "hdmi_output_crop_y": {
+              "typ": "number",
+              "description": "Crop Y offset. Percent mode uses 0-100% of source height; pixel mode uses decoded-frame pixels. Default: 0."
+            },
+            "hdmi_output_crop_w": {
+              "typ": "number",
+              "description": "Crop width. Percent mode uses 0-100% of source width; pixel mode uses decoded-frame pixels. Zero uses the remaining/full source dimension. Default: 0."
+            },
+            "hdmi_output_crop_h": {
+              "typ": "number",
+              "description": "Crop height. Percent mode uses 0-100% of source height; pixel mode uses decoded-frame pixels. Zero uses the remaining/full source dimension. Default: 0."
             }
           }
         },

@@ -262,14 +262,24 @@ hdmi_output_enabled = true
 hdmi_output_device = "/dev/dri/card0"
 hdmi_output_display = "main" # main, cluster, aux, or an injected profile id
 hdmi_output_rotation = 0     # clockwise degrees: 0, 90, 180, or 270
-hdmi_output_scaling = true   # false = 1:1 pixels when injection and HDMI modes match
-overlay_hw_accel = "auto"   # recommended on Pi boards with V4L2 H.264 decode
+hdmi_output_scaling = true   # crop first, then scale to the HDMI mode
+hdmi_output_crop_enabled = false
+hdmi_output_crop_mode = "percent" # percent or pixel; same x/y/w/h semantics as map_album_art
+hdmi_output_crop_x = 0
+hdmi_output_crop_y = 0
+hdmi_output_crop_w = 0         # zero = full/remaining dimension
+hdmi_output_crop_h = 0         # zero = full/remaining dimension
+overlay_hw_accel = "auto"      # recommended on Pi boards with V4L2 H.264 decode
 ```
 
 A connected DRM connector and a legacy KMS-capable kernel are required. If no connector is
-available, aa-proxy-rs logs the error and leaves the Android Auto stream unchanged. HDMI output
-was not physically tested in this environment; a Raspberry Pi and HDMI display are required for
-hardware verification.
+available, aa-proxy-rs logs the error and leaves the Android Auto stream unchanged. With crop
+enabled and all crop dimensions unset, protocol margins are removed and the remaining source is
+center-cropped to the rotated HDMI aspect ratio. Explicit crop values use decoded-frame
+percentages or pixels according to `hdmi_output_crop_mode`. When scaling is false, the rotated
+crop must exactly match the DRM mode; mismatches produce a black HDMI frame and a warning.
+HDMI output was not physically tested in this environment; a Raspberry Pi and HDMI display are
+required for hardware verification.
 
 The Raspberry Pi Zero W and Raspberry Pi 5 images do not include the codec driver.
 

@@ -158,6 +158,21 @@ struct ScanoutBuffer {
     pitch: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CropMode {
+    Percent,
+    Pixel,
+}
+
+impl CropMode {
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pixel" | "pixels" | "px" => Self::Pixel,
+            _ => Self::Percent,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct DrmDevice {
     file: File,
@@ -170,6 +185,15 @@ struct DrmDevice {
     pitch: usize,
     rotation: u16,
     scaling: bool,
+    crop_enabled: bool,
+    crop_mode: CropMode,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    source_width_margin: usize,
+    source_height_margin: usize,
+    last_unscaled_mismatch: Option<(usize, usize)>,
 }
 
 fn create_scanout_buffer(
@@ -254,7 +278,19 @@ unsafe impl Send for DrmDevice {}
 unsafe impl Sync for DrmDevice {}
 
 impl DrmDevice {
-    fn open(path: &Path, rotation: u16, scaling: bool) -> std::io::Result<Self> {
+    fn open(
+        path: &Path,
+        rotation: u16,
+        scaling: bool,
+        crop_enabled: bool,
+        crop_mode: CropMode,
+        crop_x: usize,
+        crop_y: usize,
+        crop_w: usize,
+        crop_h: usize,
+        source_width_margin: usize,
+        source_height_margin: usize,
+    ) -> std::io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -381,6 +417,15 @@ impl DrmDevice {
             pitch,
             rotation,
             scaling,
+            crop_enabled,
+            crop_mode,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            source_width_margin,
+            source_height_margin,
+            last_unscaled_mismatch: None,
         })
     }
 
@@ -392,21 +437,62 @@ impl DrmDevice {
         }
         let y_stride = src_w;
         let uv_stride = src_w / 2;
+        let (crop_left, crop_top, crop_w, crop_h) = crop_rect(
+            src_w,
+            src_h,
+            self.width,
+            self.height,
+            self.rotation,
+            self.crop_enabled,
+            self.crop_mode,
+            self.crop_x,
+            self.crop_y,
+            self.crop_w,
+            self.crop_h,
+            self.source_width_margin,
+            self.source_height_margin,
+        );
         let rotated_width = if matches!(self.rotation, 90 | 270) {
-            src_h
+            crop_h
         } else {
-            src_w
+            crop_w
         };
         let rotated_height = if matches!(self.rotation, 90 | 270) {
-            src_w
+            crop_w
         } else {
-            src_h
+            crop_h
         };
+        let (
+            unscaled_source_x,
+            unscaled_target_x,
+            unscaled_copy_width,
+            unscaled_source_y,
+            unscaled_target_y,
+            unscaled_copy_height,
+        ) = unscaled_copy_window(rotated_width, rotated_height, self.width, self.height);
         let rotation = self.rotation;
         let scaling = self.scaling;
         let width = self.width;
         let height = self.height;
         let pitch = self.pitch;
+        let unscaled_mismatch = !scaling && (rotated_width != width || rotated_height != height);
+        if unscaled_mismatch {
+            let dimensions = (rotated_width, rotated_height);
+            if self.last_unscaled_mismatch != Some(dimensions) {
+                warn!(
+                    "<yellow>HDMI DRM/KMS:</> hdmi_output_scaling=false is copying the rotated crop 1:1 centered in the target; crop={}x{} rotates to {}x{}, target={}x{}. Excess crop pixels are center-clipped and the remaining target area is black",
+                    crop_w,
+                    crop_h,
+                    rotated_width,
+                    rotated_height,
+                    width,
+                    height
+                );
+                self.last_unscaled_mismatch = Some(dimensions);
+            }
+        } else {
+            self.last_unscaled_mismatch = None;
+        }
         let target_fb_id = {
             let target = if self.active_front {
                 &mut self.back
@@ -417,24 +503,42 @@ impl DrmDevice {
             for y in 0..height {
                 let dst_row = y * pitch;
                 for x in 0..width {
-                    let coords = if !scaling && (x >= rotated_width || y >= rotated_height) {
-                        None
-                    } else if scaling {
+                    let coords = if scaling {
                         Some(match rotation {
-                            90 => (y * src_w / height, src_h - 1 - x * src_h / width),
-                            180 => (
-                                src_w - 1 - x * src_w / width,
-                                src_h - 1 - y * src_h / height,
+                            90 => (
+                                crop_left + y * crop_w / height,
+                                crop_top + crop_h - 1 - x * crop_h / width,
                             ),
-                            270 => (src_w - 1 - y * src_w / height, x * src_h / width),
-                            _ => (x * src_w / width, y * src_h / height),
+                            180 => (
+                                crop_left + crop_w - 1 - x * crop_w / width,
+                                crop_top + crop_h - 1 - y * crop_h / height,
+                            ),
+                            270 => (
+                                crop_left + crop_w - 1 - y * crop_w / height,
+                                crop_top + x * crop_h / width,
+                            ),
+                            _ => (
+                                crop_left + x * crop_w / width,
+                                crop_top + y * crop_h / height,
+                            ),
                         })
+                    } else if x < unscaled_target_x
+                        || x >= unscaled_target_x + unscaled_copy_width
+                        || y < unscaled_target_y
+                        || y >= unscaled_target_y + unscaled_copy_height
+                    {
+                        None
                     } else {
+                        let rotated_x = x - unscaled_target_x + unscaled_source_x;
+                        let rotated_y = y - unscaled_target_y + unscaled_source_y;
                         Some(match rotation {
-                            90 => (y, src_h - 1 - x),
-                            180 => (src_w - 1 - x, src_h - 1 - y),
-                            270 => (src_w - 1 - y, x),
-                            _ => (x, y),
+                            90 => (crop_left + rotated_y, crop_top + crop_h - 1 - rotated_x),
+                            180 => (
+                                crop_left + crop_w - 1 - rotated_x,
+                                crop_top + crop_h - 1 - rotated_y,
+                            ),
+                            270 => (crop_left + crop_w - 1 - rotated_y, crop_top + rotated_x),
+                            _ => (crop_left + rotated_x, crop_top + rotated_y),
                         })
                     };
                     let off = dst_row + x * 4;
@@ -463,26 +567,27 @@ impl DrmDevice {
             ..PageFlip::default()
         };
         if ioctl_fd(self.file.as_raw_fd(), DRM_IOCTL_MODE_PAGE_FLIP, &mut flip).is_err() {
-            let mut set = SetCrtc {
-                crtc_id: self.crtc_id,
-                buffer_id: target_fb_id,
-                ..SetCrtc::default()
-            };
-            if ioctl_fd(self.file.as_raw_fd(), DRM_IOCTL_MODE_SETCRTC, &mut set).is_ok() {
-                self.active_front = !self.active_front;
-            }
             return;
         }
+
         let mut event = [0u8; 32];
-        let read = unsafe {
-            libc::read(
-                self.file.as_raw_fd(),
-                event.as_mut_ptr().cast(),
-                event.len(),
-            )
-        };
-        if read >= 8 {
-            self.active_front = !self.active_front;
+        loop {
+            let read = unsafe {
+                libc::read(
+                    self.file.as_raw_fd(),
+                    event.as_mut_ptr().cast(),
+                    event.len(),
+                )
+            };
+            if read >= 8 {
+                self.active_front = !self.active_front;
+                break;
+            }
+            if read < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            break;
         }
     }
 }
@@ -497,6 +602,167 @@ impl Drop for DrmDevice {
 
 fn drm_error(stage: &str, err: std::io::Error) -> std::io::Error {
     std::io::Error::new(err.kind(), format!("{stage}: {err}"))
+}
+
+fn crop_rect(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rotation: u16,
+    enabled: bool,
+    mode: CropMode,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    source_width_margin: usize,
+    source_height_margin: usize,
+) -> (usize, usize, usize, usize) {
+    if !enabled {
+        return (0, 0, src_w.max(1), src_h.max(1));
+    }
+
+    let explicit_crop = crop_x > 0 || crop_y > 0 || crop_w > 0 || crop_h > 0;
+    if explicit_crop {
+        return match mode {
+            CropMode::Percent => percent_crop_rect(src_w, src_h, crop_x, crop_y, crop_w, crop_h),
+            CropMode::Pixel => pixel_crop_rect(src_w, src_h, crop_x, crop_y, crop_w, crop_h),
+        };
+    }
+
+    let (mut left, mut top, mut width, mut height) =
+        margin_crop_rect(src_w, src_h, source_width_margin, source_height_margin);
+    if dst_w == 0 || dst_h == 0 {
+        return (left, top, width, height);
+    }
+
+    let (rotated_w, rotated_h) = if matches!(rotation, 90 | 270) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let source_ratio = (rotated_w as u128) * (dst_h as u128);
+    let target_ratio = (rotated_h as u128) * (dst_w as u128);
+    if source_ratio > target_ratio {
+        let wanted_w = ((rotated_h as u128) * (dst_w as u128) / (dst_h as u128))
+            .max(1)
+            .min(rotated_w as u128) as usize;
+        let trim = rotated_w.saturating_sub(wanted_w);
+        if matches!(rotation, 90 | 270) {
+            let before = trim / 2;
+            top = top.saturating_add(before);
+            height = height.saturating_sub(trim);
+        } else {
+            let before = trim / 2;
+            left = left.saturating_add(before);
+            width = width.saturating_sub(trim);
+        }
+    } else if source_ratio < target_ratio {
+        let wanted_h = ((rotated_w as u128) * (dst_h as u128) / (dst_w as u128))
+            .max(1)
+            .min(rotated_h as u128) as usize;
+        let trim = rotated_h.saturating_sub(wanted_h);
+        if matches!(rotation, 90 | 270) {
+            let before = trim / 2;
+            left = left.saturating_add(before);
+            width = width.saturating_sub(trim);
+        } else {
+            let before = trim / 2;
+            top = top.saturating_add(before);
+            height = height.saturating_sub(trim);
+        }
+    }
+
+    (left, top, width.max(1), height.max(1))
+}
+
+fn unscaled_copy_window(
+    rotated_width: usize,
+    rotated_height: usize,
+    target_width: usize,
+    target_height: usize,
+) -> (usize, usize, usize, usize, usize, usize) {
+    let copy_width = rotated_width.min(target_width);
+    let copy_height = rotated_height.min(target_height);
+    (
+        (rotated_width - copy_width) / 2,
+        (target_width - copy_width) / 2,
+        copy_width,
+        (rotated_height - copy_height) / 2,
+        (target_height - copy_height) / 2,
+        copy_height,
+    )
+}
+
+fn margin_crop_rect(
+    src_w: usize,
+    src_h: usize,
+    width_margin: usize,
+    height_margin: usize,
+) -> (usize, usize, usize, usize) {
+    let width_margin = width_margin.min(src_w.saturating_sub(1));
+    let height_margin = height_margin.min(src_h.saturating_sub(1));
+    let left = width_margin / 2;
+    let top = height_margin / 2;
+    (
+        left,
+        top,
+        src_w.saturating_sub(width_margin).max(1),
+        src_h.saturating_sub(height_margin).max(1),
+    )
+}
+
+fn percent_crop_rect(
+    src_w: usize,
+    src_h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+) -> (usize, usize, usize, usize) {
+    let width = if crop_w == 0 {
+        src_w.max(1)
+    } else {
+        (src_w.saturating_mul(crop_w.min(100)) / 100)
+            .max(1)
+            .min(src_w.max(1))
+    };
+    let height = if crop_h == 0 {
+        src_h.max(1)
+    } else {
+        (src_h.saturating_mul(crop_h.min(100)) / 100)
+            .max(1)
+            .min(src_h.max(1))
+    };
+    let left = (src_w.saturating_mul(crop_x.min(100)) / 100).min(src_w.saturating_sub(width));
+    let top = (src_h.saturating_mul(crop_y.min(100)) / 100).min(src_h.saturating_sub(height));
+    (left, top, width, height)
+}
+
+fn pixel_crop_rect(
+    src_w: usize,
+    src_h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+) -> (usize, usize, usize, usize) {
+    let left = crop_x.min(src_w.saturating_sub(1));
+    let top = crop_y.min(src_h.saturating_sub(1));
+    let max_w = src_w.saturating_sub(left).max(1);
+    let max_h = src_h.saturating_sub(top).max(1);
+    let width = if crop_w == 0 {
+        max_w
+    } else {
+        crop_w.min(max_w).max(1)
+    };
+    let height = if crop_h == 0 {
+        max_h
+    } else {
+        crop_h.min(max_h).max(1)
+    };
+    (left, top, width, height)
 }
 
 fn ioctl_fd<T>(fd: RawFd, request: libc::c_ulong, data: &mut T) -> std::io::Result<()> {
@@ -517,6 +783,14 @@ pub fn configure(
     channels: impl IntoIterator<Item = u8>,
     rotation: u16,
     scaling: bool,
+    crop_enabled: bool,
+    crop_mode: &str,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    source_width_margin: usize,
+    source_height_margin: usize,
 ) -> bool {
     let channels: HashSet<u8> = channels.into_iter().collect();
     let rotation = match rotation {
@@ -540,18 +814,48 @@ pub fn configure(
             if let Some(dev) = device.as_mut() {
                 dev.rotation = rotation;
                 dev.scaling = scaling;
+                dev.crop_enabled = crop_enabled;
+                dev.crop_mode = CropMode::parse(crop_mode);
+                dev.crop_x = crop_x;
+                dev.crop_y = crop_y;
+                dev.crop_w = crop_w;
+                dev.crop_h = crop_h;
+                dev.source_width_margin = source_width_margin;
+                dev.source_height_margin = source_height_margin;
+                dev.last_unscaled_mismatch = None;
             }
             return true;
         }
         *device = None;
     }
-    match DrmDevice::open(path, rotation, scaling) {
+    match DrmDevice::open(
+        path,
+        rotation,
+        scaling,
+        crop_enabled,
+        CropMode::parse(crop_mode),
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+        source_width_margin,
+        source_height_margin,
+    ) {
         Ok(dev) => {
             info!(
-                "<green>HDMI DRM/KMS:</> {}x{} rotation={} on {}",
+                "<green>HDMI DRM/KMS:</> {}x{} rotation={} scaling={} crop={} mode={:?} rect={}x{}+{}+{} protocol_margins={}x{} on {}",
                 dev.width,
                 dev.height,
                 dev.rotation,
+                dev.scaling,
+                dev.crop_enabled,
+                dev.crop_mode,
+                dev.crop_w,
+                dev.crop_h,
+                dev.crop_x,
+                dev.crop_y,
+                dev.source_width_margin,
+                dev.source_height_margin,
                 path.display()
             );
             *device = Some(dev);
@@ -600,10 +904,114 @@ pub fn submit_frame(channel: u8, frame: &YuvFrame) {
 
 #[cfg(test)]
 mod tests {
+    use super::{crop_rect, unscaled_copy_window, CropMode};
+
     #[test]
     fn yuv_conversion_constants_are_bt601_limited_range() {
         let c = 235 - 16;
         assert_eq!(((298 * c + 128) >> 8).clamp(0, 255), 255);
         assert_eq!(((298 * 0 + 128) >> 8).clamp(0, 255), 0);
+    }
+
+    #[test]
+    fn crop_rect_uses_centered_protocol_margins_and_target_aspect_ratio() {
+        let (left, top, width, height) = crop_rect(
+            1920,
+            1080,
+            400,
+            1280,
+            270,
+            true,
+            CropMode::Percent,
+            0,
+            0,
+            0,
+            0,
+            270,
+            344,
+        );
+        assert_eq!((left, top, width, height), (135, 282, 1650, 515));
+    }
+
+    #[test]
+    fn crop_rect_percent_matches_map_album_art_semantics() {
+        assert_eq!(
+            crop_rect(
+                800,
+                480,
+                400,
+                240,
+                0,
+                true,
+                CropMode::Percent,
+                25,
+                25,
+                50,
+                50,
+                0,
+                0,
+            ),
+            (200, 120, 400, 240)
+        );
+    }
+
+    #[test]
+    fn crop_rect_pixel_matches_map_album_art_semantics() {
+        assert_eq!(
+            crop_rect(
+                800,
+                480,
+                400,
+                240,
+                0,
+                true,
+                CropMode::Pixel,
+                275,
+                115,
+                250,
+                230,
+                0,
+                0,
+            ),
+            (275, 115, 250, 230)
+        );
+    }
+
+    #[test]
+    fn crop_rect_disabled_preserves_full_frame() {
+        assert_eq!(
+            crop_rect(
+                1920,
+                1080,
+                400,
+                1280,
+                270,
+                false,
+                CropMode::Percent,
+                25,
+                25,
+                50,
+                50,
+                270,
+                344,
+            ),
+            (0, 0, 1920, 1080)
+        );
+    }
+
+    #[test]
+    fn unscaled_copy_leaves_black_remainder_for_smaller_crop() {
+        assert_eq!(
+            unscaled_copy_window(380, 1260, 400, 1280),
+            (0, 10, 380, 0, 10, 1260)
+        );
+    }
+
+    #[test]
+    fn unscaled_copy_clips_larger_crop_to_target() {
+        assert_eq!(
+            unscaled_copy_window(420, 1300, 400, 1280),
+            (10, 0, 400, 10, 0, 1280)
+        );
     }
 }

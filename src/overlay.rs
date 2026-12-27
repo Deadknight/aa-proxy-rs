@@ -1585,10 +1585,17 @@ pub fn register_hdmi_output_from_sdr(
     display_selector: &str,
     rotation: u16,
     scaling: bool,
+    crop_enabled: bool,
+    crop_mode: &str,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
     hw_accel: crate::config::OverlayHwAccel,
     v4l2_decoder: &str,
     v4l2_encoder: &str,
     injected_display_ids: &HashMap<u8, String>,
+    inject_displays_file: &Path,
 ) {
     if !enabled {
         crate::drm_output::disable();
@@ -1604,35 +1611,136 @@ pub fn register_hdmi_output_from_sdr(
         return;
     }
 
-    let channels: Vec<u8> = sdr
-        .services
-        .iter()
-        .filter_map(|svc| {
-            let ch = u8::try_from(svc.id()).ok()?;
-            let sink = svc.media_sink_service.as_ref()?;
-            let is_video = sink.available_type() == MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP
-                || !sink.video_configs.is_empty();
-            if !is_video
-                || !hdmi_display_selected(
-                    display_selector,
-                    sink.display_type(),
-                    injected_display_ids.get(&ch),
-                )
-            {
-                return None;
+    let configured_margins: HashMap<String, (usize, usize)> =
+        match crate::inject_displays::read_inject_displays_file_sync(inject_displays_file) {
+            Ok(file) => file
+                .displays
+                .into_iter()
+                .map(|profile| {
+                    (
+                        profile.id,
+                        (
+                            profile.width_margin as usize,
+                            profile.height_margin as usize,
+                        ),
+                    )
+                })
+                .collect(),
+            Err(err) => {
+                warn!(
+                    "HDMI DRM/KMS: failed to read injected display margins from {}: {:#}",
+                    inject_displays_file.display(),
+                    err
+                );
+                HashMap::new()
             }
-            Some(ch)
-        })
-        .collect();
+        };
+    let mut candidates: Vec<(u8, bool, usize, usize)> = Vec::new();
+    for svc in &sdr.services {
+        let Some(ch) = u8::try_from(svc.id()).ok() else {
+            continue;
+        };
+        let Some(sink) = svc.media_sink_service.as_ref() else {
+            continue;
+        };
+        let is_video = sink.available_type() == MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP
+            || !sink.video_configs.is_empty();
+        if !is_video
+            || !hdmi_display_selected(
+                display_selector,
+                sink.display_type(),
+                injected_display_ids.get(&ch),
+            )
+        {
+            continue;
+        }
+        let (wire_width_margin, wire_height_margin) = sink
+            .video_configs
+            .first()
+            .map(|video_cfg| {
+                (
+                    video_cfg.width_margin() as usize,
+                    video_cfg.height_margin() as usize,
+                )
+            })
+            .unwrap_or((0, 0));
+        let injected = injected_display_ids.contains_key(&ch);
+        let configured = injected_display_ids
+            .get(&ch)
+            .and_then(|profile_id| configured_margins.get(profile_id));
+        let (width_margin, height_margin) = configured
+            .copied()
+            .unwrap_or((wire_width_margin, wire_height_margin));
+        debug!(
+            "HDMI DRM/KMS: candidate channel={:#04x} display={:?} injected={} profile={:?} wire_margins={}x{} configured_margins={:?} effective_margins={}x{}",
+            ch,
+            sink.display_type(),
+            injected,
+            injected_display_ids.get(&ch),
+            wire_width_margin,
+            wire_height_margin,
+            configured,
+            width_margin,
+            height_margin
+        );
+        if injected {
+            info!(
+                "HDMI DRM/KMS: injected profile {:?} margins wire={}x{} configured={}x{} effective={}x{}",
+                injected_display_ids.get(&ch),
+                wire_width_margin,
+                wire_height_margin,
+                configured.map(|margins| margins.0).unwrap_or(wire_width_margin),
+                configured.map(|margins| margins.1).unwrap_or(wire_height_margin),
+                width_margin,
+                height_margin
+            );
+        }
+        candidates.push((ch, injected, width_margin, height_margin));
+    }
 
-    if channels.is_empty() {
+    let selector_is_cluster = display_selector.trim().eq_ignore_ascii_case("cluster");
+    if selector_is_cluster && candidates.iter().any(|candidate| candidate.1) {
+        candidates.retain(|candidate| candidate.1);
+    }
+
+    let Some((source_width_margin, source_height_margin)) = candidates
+        .iter()
+        .find(|candidate| candidate.1)
+        .map(|candidate| (candidate.2, candidate.3))
+        .or_else(|| {
+            candidates
+                .first()
+                .map(|candidate| (candidate.2, candidate.3))
+        })
+    else {
         warn!(
             "HDMI DRM/KMS: no video channel matched display selector {:?}",
             display_selector
         );
         return;
-    }
-    if !crate::drm_output::configure(device, channels.iter().copied(), rotation, scaling) {
+    };
+    let channels: Vec<u8> = candidates.iter().map(|candidate| candidate.0).collect();
+    info!(
+        "HDMI DRM/KMS: selected channels={:?} protocol_margins={}x{} injected={}",
+        channels,
+        source_width_margin,
+        source_height_margin,
+        candidates.iter().any(|candidate| candidate.1)
+    );
+    if !crate::drm_output::configure(
+        device,
+        channels.iter().copied(),
+        rotation,
+        scaling,
+        crop_enabled,
+        crop_mode,
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+        source_width_margin,
+        source_height_margin,
+    ) {
         return;
     }
     if SESSION_OVERLAY_ENABLED.load(Ordering::Acquire) {
