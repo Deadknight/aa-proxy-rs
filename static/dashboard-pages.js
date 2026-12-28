@@ -24,7 +24,53 @@
     window.scrollTo(0, 0);
     document.dispatchEvent(new CustomEvent('dashboard-page', { detail: { page } }));
   }
+  function setupConfigSectionNav() {
+    const list = document.getElementById('config-section-nav-list');
+    const select = document.getElementById('config-section-select');
+    const grid = document.querySelector('#config-page .config-grid');
+    if (!list || !grid || list.dataset.ready === 'true') return;
+    const sections = Array.from(grid.children).filter((wrapper) =>
+      wrapper.matches('.config-card-wrapper') &&
+      wrapper.querySelector(':scope > details.config-card > summary.card-header'),
+    );
+    for (const wrapper of sections) {
+      const summary = wrapper.querySelector(':scope > details.config-card > summary.card-header');
+      const title = summary.textContent.replace(/\s+/g, ' ').trim();
+      const jumpToSection = () => {
+        const details = wrapper.querySelector(':scope > details.config-card');
+        if (!details) return;
+        details.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        summary.focus({ preventScroll: true });
+      };
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'config-section-nav-item';
+      button.dataset.label = title;
+      button.setAttribute('aria-label', title);
+      if (wrapper.dataset.advanced === 'true') button.dataset.advanced = 'true';
+      button.innerHTML = '<span aria-hidden="true"></span><span class="sr-only"></span>';
+      button.querySelector('.sr-only').textContent = title;
+      button.addEventListener('click', jumpToSection);
+      list.append(button);
+      if (select) {
+        const option = document.createElement('option');
+        option.value = String(list.children.length - 1);
+        option.textContent = title;
+        if (wrapper.dataset.advanced === 'true') option.dataset.advanced = 'true';
+        select.append(option);
+      }
+    }
+    if (select) {
+      select.addEventListener('change', () => {
+        const button = list.children[Number(select.value)];
+        if (button) button.click();
+        select.value = '';
+      });
+    }
+    list.dataset.ready = 'true';
+  }
   document.addEventListener('DOMContentLoaded', () => {
+    setupConfigSectionNav();
     for (const btn of document.querySelectorAll('.page-tab')) {
       btn.addEventListener('click', () => {
         const page = btn.dataset.page;
