@@ -17,6 +17,20 @@ fn default_codec_resolution() -> VideoCodecResolutionType {
     VideoCodecResolutionType::VIDEO_1280x720
 }
 
+pub fn video_resolution_dimensions(resolution: VideoCodecResolutionType) -> (i32, i32) {
+    match resolution {
+        VideoCodecResolutionType::VIDEO_800x480 => (800, 480),
+        VideoCodecResolutionType::VIDEO_1280x720 => (1280, 720),
+        VideoCodecResolutionType::VIDEO_1920x1080 => (1920, 1080),
+        VideoCodecResolutionType::VIDEO_2560x1440 => (2560, 1440),
+        VideoCodecResolutionType::VIDEO_3840x2160 => (3840, 2160),
+        VideoCodecResolutionType::VIDEO_720x1280 => (720, 1280),
+        VideoCodecResolutionType::VIDEO_1080x1920 => (1080, 1920),
+        VideoCodecResolutionType::VIDEO_1440x2560 => (1440, 2560),
+        VideoCodecResolutionType::VIDEO_2160x3840 => (2160, 3840),
+    }
+}
+
 fn default_frame_rate() -> VideoFrameRateType {
     VideoFrameRateType::VIDEO_FPS_30
 }
@@ -164,6 +178,9 @@ pub struct InjectDisplaysFile {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub displays: Vec<InjectDisplayProfile>,
+    /// Optional direct DRM/KMS outputs. Empty keeps the legacy hdmi_output_* config path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<DrmOutputProfile>,
 }
 
 impl Default for InjectDisplaysFile {
@@ -171,6 +188,60 @@ impl Default for InjectDisplaysFile {
         Self {
             enabled: true,
             displays: Vec::new(),
+            outputs: Vec::new(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrmOutputProfile {
+    /// Stable output name, e.g. hdmi-1 or dsi-1.
+    pub id: String,
+    pub enabled: bool,
+    /// DRM card node, normally /dev/dri/card0.
+    pub device: PathBuf,
+    /// Explicit connector name, e.g. HDMI-A-1 or DSI-1.
+    pub connector: String,
+    /// Injected display profile id or main/cluster/aux.
+    pub display: String,
+    pub rotation: u16,
+    pub scaling: bool,
+    pub crop_enabled: bool,
+    pub crop_mode: String,
+    pub crop_x: u32,
+    pub crop_y: u32,
+    pub crop_w: u32,
+    pub crop_h: u32,
+    /// Optional evdev touchscreen bridged to this output's display input source.
+    pub touch_enabled: bool,
+    pub touch_device: PathBuf,
+    pub touch_width: i32,
+    pub touch_height: i32,
+    /// Clockwise rotation applied to evdev touchscreen coordinates, independent of DRM scanout.
+    pub touch_rotation: u16,
+}
+
+impl Default for DrmOutputProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: false,
+            device: PathBuf::from("/dev/dri/card0"),
+            connector: String::new(),
+            display: String::from("main"),
+            rotation: 0,
+            scaling: true,
+            crop_enabled: false,
+            crop_mode: String::from("percent"),
+            crop_x: 0,
+            crop_y: 0,
+            crop_w: 0,
+            crop_h: 0,
+            touch_enabled: false,
+            touch_device: PathBuf::new(),
+            touch_width: 1280,
+            touch_height: 720,
+            touch_rotation: 0,
         }
     }
 }
@@ -268,6 +339,7 @@ pub struct InjectDisplaysResponse {
     pub display_id_mode: &'static str,
     pub file: String,
     pub displays: Vec<InjectDisplayProfile>,
+    pub outputs: Vec<DrmOutputProfile>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -434,6 +506,7 @@ pub fn response_for(path: &Path, file: InjectDisplaysFile) -> InjectDisplaysResp
         display_id_mode: "auto_max_plus_one",
         file: path.display().to_string(),
         displays: file.displays,
+        outputs: file.outputs,
     }
 }
 
@@ -517,4 +590,34 @@ pub async fn delete_display(path: PathBuf, id: &str) -> Result<Option<InjectDisp
 
     write_inject_displays_file(&path, &file).await?;
     Ok(Some(response_for(&path, file)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DrmOutputProfile;
+
+    #[test]
+    fn drm_output_touch_rotation_defaults_to_zero() {
+        let output: DrmOutputProfile = toml_edit::de::from_str(
+            r#"
+                rotation = 270
+            "#,
+        )
+        .expect("legacy DRM output config should parse");
+        assert_eq!(output.rotation, 270);
+        assert_eq!(output.touch_rotation, 0);
+    }
+
+    #[test]
+    fn drm_output_touch_rotation_is_configurable() {
+        let output: DrmOutputProfile = toml_edit::de::from_str(
+            r#"
+                rotation = 270
+                touch_rotation = 90
+            "#,
+        )
+        .expect("touch rotation should parse");
+        assert_eq!(output.rotation, 270);
+        assert_eq!(output.touch_rotation, 90);
+    }
 }

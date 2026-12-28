@@ -459,7 +459,7 @@
           "values": {
             "inject_displays_file": {
               "typ": "string",
-              "description": "TOML file used to store injected display service profiles. Supports multiple main/cluster/auxiliary media sink entries. Display IDs are assigned automatically from the current SDR. Default: `/data/aa-proxy-rs/inject-displays.toml`. Supersedes the legacy `inject_display_types` / `inject_cluster_*` / `inject_aux_*` fields below (kept for backward compatibility but ignored at runtime)."
+              "description": " TOML file used to store injected display service profiles and optional DRM/KMS output mappings. Supports multiple main/cluster/auxiliary media sink entries plus independently enabled physical outputs (for example HDMI-A-1 and DSI-1). Output touch mappings use `touch_enabled`, `touch_device`, `touch_width`, `touch_height`, optional `touch_rotation` (default `0`), and the selected output crop/DRM `rotation`; advertised touchscreen dimensions match the profile video resolution and events use source-video pixel coordinates. Display IDs are assigned automatically from the current SDR. Default: `/data/aa-proxy-rs/inject-displays.toml`. Supersedes the legacy `inject_display_types` / `inject_cluster_*` / `inject_aux_*` fields below (kept for backward compatibility but ignored at runtime)."
             }
           }
         },

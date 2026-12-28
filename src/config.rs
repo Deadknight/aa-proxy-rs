@@ -697,7 +697,8 @@ pub struct AppConfig {
     pub sdr_ui_override_autocreate_profiles: bool,
     /// TOML file that stores per-vehicle and optional per-phone SDR UI overrides.
     pub sdr_ui_override_file: PathBuf,
-    /// TOML file used to store injected display service profiles. Display IDs are assigned automatically from the current SDR.
+    /// TOML file used to store injected display profiles and optional independent DRM/KMS output mappings.
+    /// Display IDs are assigned automatically from the current SDR.
     pub inject_displays_file: PathBuf,
     /// Enable the H.264 text overlay (decode -> draw -> re-encode of the phone video).
     /// Disabled by default; when false the video path is completely untouched.

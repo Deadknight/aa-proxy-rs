@@ -19,6 +19,7 @@ const DRM_IOCTL_MODE_GETRESOURCES: libc::c_ulong = 0xc04064a0;
 const DRM_IOCTL_MODE_SETCRTC: libc::c_ulong = 0xc06864a2;
 const DRM_IOCTL_MODE_GETENCODER: libc::c_ulong = 0xc01464a6;
 const DRM_IOCTL_MODE_GETCONNECTOR: libc::c_ulong = 0xc05064a7;
+const DRM_IOCTL_MODE_GETCRTC: libc::c_ulong = 0xc05064a1;
 const DRM_IOCTL_MODE_ADDFB: libc::c_ulong = 0xc01c64ae;
 const DRM_IOCTL_MODE_RMFB: libc::c_ulong = 0xc00464af;
 const DRM_IOCTL_MODE_CREATE_DUMB: libc::c_ulong = 0xc02064b2;
@@ -75,7 +76,7 @@ struct Encoder {
 }
 
 #[repr(C)]
-#[derive(Default, Copy, Clone)]
+#[derive(Default, Copy, Clone, Debug)]
 struct ModeInfo {
     clock: u32,
     hdisplay: u16,
@@ -106,6 +107,17 @@ struct SetCrtc {
     gamma_size: u32,
     mode_valid: u32,
     mode: ModeInfo,
+}
+
+#[derive(Debug)]
+struct SavedCrtc {
+    crtc_id: u32,
+    buffer_id: u32,
+    x: u32,
+    y: u32,
+    mode_valid: u32,
+    mode: ModeInfo,
+    connectors: Vec<u32>,
 }
 
 #[repr(C)]
@@ -178,6 +190,7 @@ struct DrmDevice {
     file: File,
     front: ScanoutBuffer,
     back: ScanoutBuffer,
+    previous_crtc: SavedCrtc,
     active_front: bool,
     crtc_id: u32,
     width: usize,
@@ -273,6 +286,31 @@ fn destroy_scanout_buffer(fd: libc::c_int, buffer: &ScanoutBuffer) {
     let _ = ioctl_fd(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dumb);
 }
 
+fn read_current_crtc(fd: RawFd, crtc_id: u32) -> std::io::Result<SavedCrtc> {
+    let mut crtc = SetCrtc {
+        crtc_id,
+        ..SetCrtc::default()
+    };
+    ioctl_fd(fd, DRM_IOCTL_MODE_GETCRTC, &mut crtc).map_err(|err| drm_error("GETCRTC", err))?;
+
+    let mut connectors = vec![0u32; crtc.count_connectors as usize];
+    if !connectors.is_empty() {
+        crtc.connectors_ptr = connectors.as_mut_ptr() as u64;
+        ioctl_fd(fd, DRM_IOCTL_MODE_GETCRTC, &mut crtc)
+            .map_err(|err| drm_error("GETCRTC(connectors)", err))?;
+    }
+
+    Ok(SavedCrtc {
+        crtc_id,
+        buffer_id: crtc.buffer_id,
+        x: crtc.x,
+        y: crtc.y,
+        mode_valid: crtc.mode_valid,
+        mode: crtc.mode,
+        connectors,
+    })
+}
+
 // The mapped dumb buffers are owned by this process and only touched by the pipeline worker.
 unsafe impl Send for DrmDevice {}
 unsafe impl Sync for DrmDevice {}
@@ -280,6 +318,7 @@ unsafe impl Sync for DrmDevice {}
 impl DrmDevice {
     fn open(
         path: &Path,
+        connector_name: Option<&str>,
         rotation: u16,
         scaling: bool,
         crop_enabled: bool,
@@ -329,6 +368,12 @@ impl DrmDevice {
             if conn.connection != DRM_MODE_CONNECTED || conn.count_modes == 0 {
                 continue;
             }
+            if let Some(expected) = connector_name.filter(|name| !name.trim().is_empty()) {
+                let actual = drm_connector_name(conn.connector_type, conn.connector_type_id);
+                if !actual.eq_ignore_ascii_case(expected.trim()) {
+                    continue;
+                }
+            }
             let mut modes = vec![ModeInfo::default(); conn.count_modes as usize];
             let mut props = vec![0u32; conn.count_props as usize];
             let mut prop_values = vec![0u64; conn.count_props as usize];
@@ -377,10 +422,18 @@ impl DrmDevice {
             break;
         }
         let (connector_id, crtc_id, mode) = selected.ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "no connected DRM connector")
+            let detail = connector_name
+                .filter(|name| !name.trim().is_empty())
+                .map(|name| format!(" named {name}"))
+                .unwrap_or_default();
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no connected DRM connector{detail}"),
+            )
         })?;
         let width = mode.hdisplay as usize;
         let height = mode.vdisplay as usize;
+        let previous_crtc = read_current_crtc(fd, crtc_id)?;
 
         let front = create_scanout_buffer(fd, width, height)?;
         let back = match create_scanout_buffer(fd, width, height) {
@@ -410,6 +463,7 @@ impl DrmDevice {
             file,
             front,
             back,
+            previous_crtc,
             active_front: true,
             crtc_id,
             width,
@@ -595,13 +649,87 @@ impl DrmDevice {
 impl Drop for DrmDevice {
     fn drop(&mut self) {
         let fd = self.file.as_raw_fd();
+        let mut connectors = self.previous_crtc.connectors.clone();
+        let mut restore = SetCrtc {
+            connectors_ptr: if connectors.is_empty() {
+                0
+            } else {
+                connectors.as_mut_ptr() as u64
+            },
+            count_connectors: connectors.len() as u32,
+            crtc_id: self.previous_crtc.crtc_id,
+            buffer_id: self.previous_crtc.buffer_id,
+            x: self.previous_crtc.x,
+            y: self.previous_crtc.y,
+            mode_valid: self.previous_crtc.mode_valid,
+            mode: self.previous_crtc.mode,
+            ..SetCrtc::default()
+        };
+        if let Err(err) = ioctl_fd(fd, DRM_IOCTL_MODE_SETCRTC, &mut restore) {
+            warn!(
+                "<yellow>DRM/KMS:</> failed to restore CRTC {} framebuffer {}: {}",
+                self.previous_crtc.crtc_id, self.previous_crtc.buffer_id, err
+            );
+        }
         destroy_scanout_buffer(fd, &self.back);
         destroy_scanout_buffer(fd, &self.front);
     }
 }
 
+fn drm_connector_name(connector_type: u32, connector_type_id: u32) -> String {
+    let prefix = match connector_type {
+        11 => "HDMI-A",
+        16 => "DSI",
+        10 => "DVI-I",
+        12 => "HDMI-B",
+        13 => "VGA",
+        14 => "DisplayPort",
+        15 => "TV",
+        _ => "DRM",
+    };
+    format!("{prefix}-{}", connector_type_id.max(1))
+}
+
+#[derive(Debug)]
+struct ConfiguredOutput {
+    channels: HashSet<u8>,
+    device: DrmDevice,
+}
+
 fn drm_error(stage: &str, err: std::io::Error) -> std::io::Error {
     std::io::Error::new(err.kind(), format!("{stage}: {err}"))
+}
+
+pub(crate) fn source_crop_rect(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rotation: u16,
+    enabled: bool,
+    crop_mode: &str,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    source_width_margin: usize,
+    source_height_margin: usize,
+) -> (usize, usize, usize, usize) {
+    crop_rect(
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        rotation,
+        enabled,
+        CropMode::parse(crop_mode),
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+        source_width_margin,
+        source_height_margin,
+    )
 }
 
 fn crop_rect(
@@ -677,7 +805,7 @@ fn crop_rect(
     (left, top, width.max(1), height.max(1))
 }
 
-fn unscaled_copy_window(
+pub(crate) fn unscaled_copy_window(
     rotated_width: usize,
     rotated_height: usize,
     target_width: usize,
@@ -774,9 +902,25 @@ fn ioctl_fd<T>(fd: RawFd, request: libc::c_ulong, data: &mut T) -> std::io::Resu
     }
 }
 
-static DEVICE: LazyLock<Mutex<Option<DrmDevice>>> = LazyLock::new(|| Mutex::new(None));
-static DEVICE_PATH: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
-static CHANNELS: LazyLock<Mutex<HashSet<u8>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static DEVICES: LazyLock<Mutex<Vec<ConfiguredOutput>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+#[derive(Debug, Clone)]
+pub struct OutputConfig {
+    pub id: String,
+    pub path: PathBuf,
+    pub connector: String,
+    pub channels: HashSet<u8>,
+    pub rotation: u16,
+    pub scaling: bool,
+    pub crop_enabled: bool,
+    pub crop_mode: String,
+    pub crop_x: usize,
+    pub crop_y: usize,
+    pub crop_w: usize,
+    pub crop_h: usize,
+    pub source_width_margin: usize,
+    pub source_height_margin: usize,
+}
 
 pub fn configure(
     path: &Path,
@@ -792,119 +936,110 @@ pub fn configure(
     source_width_margin: usize,
     source_height_margin: usize,
 ) -> bool {
-    let channels: HashSet<u8> = channels.into_iter().collect();
-    let rotation = match rotation {
-        0 | 90 | 180 | 270 => rotation,
-        invalid => {
-            warn!("<yellow>HDMI DRM/KMS:</> unsupported rotation {invalid}; using 0 degrees");
-            0
-        }
-    };
-    if let Ok(mut guard) = CHANNELS.lock() {
-        *guard = channels;
-    }
-    let Ok(mut device) = DEVICE.lock() else {
-        return false;
-    };
-    let requested_path = path.to_path_buf();
-    if device.is_some() {
-        let same_path = DEVICE_PATH.lock().ok().and_then(|current| current.clone())
-            == Some(requested_path.clone());
-        if same_path {
-            if let Some(dev) = device.as_mut() {
-                dev.rotation = rotation;
-                dev.scaling = scaling;
-                dev.crop_enabled = crop_enabled;
-                dev.crop_mode = CropMode::parse(crop_mode);
-                dev.crop_x = crop_x;
-                dev.crop_y = crop_y;
-                dev.crop_w = crop_w;
-                dev.crop_h = crop_h;
-                dev.source_width_margin = source_width_margin;
-                dev.source_height_margin = source_height_margin;
-                dev.last_unscaled_mismatch = None;
-            }
-            return true;
-        }
-        *device = None;
-    }
-    match DrmDevice::open(
-        path,
+    configure_outputs(vec![OutputConfig {
+        id: "legacy-hdmi".to_string(),
+        path: path.to_path_buf(),
+        connector: String::new(),
+        channels: channels.into_iter().collect(),
         rotation,
         scaling,
         crop_enabled,
-        CropMode::parse(crop_mode),
+        crop_mode: crop_mode.to_string(),
         crop_x,
         crop_y,
         crop_w,
         crop_h,
         source_width_margin,
         source_height_margin,
-    ) {
-        Ok(dev) => {
-            info!(
-                "<green>HDMI DRM/KMS:</> {}x{} rotation={} scaling={} crop={} mode={:?} rect={}x{}+{}+{} protocol_margins={}x{} on {}",
-                dev.width,
-                dev.height,
-                dev.rotation,
-                dev.scaling,
-                dev.crop_enabled,
-                dev.crop_mode,
-                dev.crop_w,
-                dev.crop_h,
-                dev.crop_x,
-                dev.crop_y,
-                dev.source_width_margin,
-                dev.source_height_margin,
-                path.display()
-            );
-            *device = Some(dev);
-            if let Ok(mut current) = DEVICE_PATH.lock() {
-                *current = Some(requested_path);
+    }])
+}
+
+pub fn configure_outputs(configs: Vec<OutputConfig>) -> bool {
+    let Ok(mut devices) = DEVICES.lock() else {
+        return false;
+    };
+    devices.clear();
+    let mut initialized = 0usize;
+    for config in configs {
+        let rotation = match config.rotation {
+            0 | 90 | 180 | 270 => config.rotation,
+            invalid => {
+                warn!(
+                    "<yellow>DRM/KMS:</> output {} has unsupported rotation {invalid}; using 0 degrees",
+                    config.id
+                );
+                0
             }
-            true
-        }
-        Err(err) => {
-            warn!(
-                "<yellow>HDMI DRM/KMS:</> failed to initialize {}: {}; HDMI output disabled for this session",
-                path.display(),
+        };
+        match DrmDevice::open(
+            &config.path,
+            (!config.connector.trim().is_empty()).then_some(config.connector.as_str()),
+            rotation,
+            config.scaling,
+            config.crop_enabled,
+            CropMode::parse(&config.crop_mode),
+            config.crop_x,
+            config.crop_y,
+            config.crop_w,
+            config.crop_h,
+            config.source_width_margin,
+            config.source_height_margin,
+        ) {
+            Ok(device) => {
+                info!(
+                    "<green>DRM/KMS:</> output={} connector={} {}x{} rotation={} scaling={} crop={} on {}",
+                    config.id,
+                    if config.connector.trim().is_empty() { "<auto>" } else { config.connector.trim() },
+                    device.width,
+                    device.height,
+                    device.rotation,
+                    device.scaling,
+                    device.crop_enabled,
+                    config.path.display()
+                );
+                devices.push(ConfiguredOutput {
+                    channels: config.channels,
+                    device,
+                });
+                initialized += 1;
+            }
+            Err(err) => warn!(
+                "<yellow>DRM/KMS:</> failed to initialize output {} on {} ({}): {}; output disabled for this session",
+                config.id,
+                config.path.display(),
+                config.connector,
                 err
-            );
-            false
+            ),
         }
     }
+    initialized > 0
 }
 
 pub fn disable() {
-    if let Ok(mut channels) = CHANNELS.lock() {
-        channels.clear();
-    }
-    if let Ok(mut device) = DEVICE.lock() {
-        *device = None;
-    }
-    if let Ok(mut current) = DEVICE_PATH.lock() {
-        *current = None;
+    if let Ok(mut devices) = DEVICES.lock() {
+        devices.clear();
     }
 }
 
 pub fn submit_frame(channel: u8, frame: &YuvFrame) {
-    let selected = CHANNELS
-        .lock()
-        .map(|channels| channels.contains(&channel))
-        .unwrap_or(false);
-    if !selected {
-        return;
-    }
-    if let Ok(mut device) = DEVICE.lock() {
-        if let Some(device) = device.as_mut() {
-            device.write_frame(frame);
+    if let Ok(mut devices) = DEVICES.lock() {
+        for output in devices.iter_mut() {
+            if output.channels.contains(&channel) {
+                output.device.write_frame(frame);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{crop_rect, unscaled_copy_window, CropMode};
+    use super::{crop_rect, drm_connector_name, unscaled_copy_window, CropMode};
+
+    #[test]
+    fn connector_names_select_explicit_physical_outputs() {
+        assert_eq!(drm_connector_name(11, 1), "HDMI-A-1");
+        assert_eq!(drm_connector_name(16, 1), "DSI-1");
+    }
 
     #[test]
     fn yuv_conversion_constants_are_bt601_limited_range() {
@@ -914,6 +1049,15 @@ mod tests {
     }
 
     #[test]
+    fn source_crop_rect_matches_internal_crop_rect() {
+        assert_eq!(
+            super::source_crop_rect(
+                1920, 1080, 1280, 400, 270, true, "pixel", 330, 350, 1260, 380, 0, 0,
+            ),
+            (330, 350, 1260, 380)
+        );
+    }
+
     fn crop_rect_uses_centered_protocol_margins_and_target_aspect_ratio() {
         let (left, top, width, height) = crop_rect(
             1920,

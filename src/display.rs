@@ -75,8 +75,6 @@ struct DisplayProfile {
     stable_content_insets: Option<InjectDisplayInsets>,
     density: u32,
     viewing_distance: u32,
-    touch_width: i32,
-    touch_height: i32,
     input_touchscreen: bool,
     input_source: bool,
 }
@@ -120,8 +118,6 @@ fn profile_from_config(profile: &InjectDisplayProfile, display_id: u32) -> Displ
         stable_content_insets: profile.stable_content_insets.clone(),
         density: profile.density,
         viewing_distance: profile.viewing_distance,
-        touch_width: profile.touch_width,
-        touch_height: profile.touch_height,
         input_touchscreen: profile.input_touchscreen,
         input_source: profile.input_source,
     }
@@ -163,6 +159,21 @@ fn has_input_display(msg: &ServiceDiscoveryResponse, display_id: u32) -> bool {
 
 fn next_service_id(msg: &ServiceDiscoveryResponse) -> i32 {
     msg.services.iter().map(|s| s.id()).max().unwrap_or(0) + 1
+}
+
+const AUX_MEDIA_SERVICE_ID: i32 = 14;
+const AUX_INPUT_SERVICE_ID: i32 = 15;
+
+fn next_available_service_id(msg: &ServiceDiscoveryResponse, preferred: i32, avoid: &[i32]) -> i32 {
+    if !avoid.contains(&preferred) && !msg.services.iter().any(|svc| svc.id() == preferred) {
+        return preferred;
+    }
+
+    let mut id = next_service_id(msg);
+    while avoid.contains(&id) {
+        id += 1;
+    }
+    id
 }
 
 fn insets_from_profile(value: Option<&InjectDisplayInsets>) -> Insets {
@@ -220,6 +231,22 @@ fn create_media_sink_service(id: i32, profile: DisplayProfile) -> Service {
     service
 }
 
+fn content_dimension(codec_dimension: i32, margin: u32) -> i32 {
+    let codec_dimension = codec_dimension.max(1) as u32;
+    codec_dimension
+        .saturating_sub(margin.min(codec_dimension.saturating_sub(1)))
+        .max(1) as i32
+}
+
+fn touchscreen_dimensions(profile: &DisplayProfile) -> (i32, i32) {
+    let (codec_width, codec_height) =
+        crate::inject_displays::video_resolution_dimensions(profile.codec_resolution);
+    (
+        content_dimension(codec_width, profile.width_margin),
+        content_dimension(codec_height, profile.height_margin),
+    )
+}
+
 fn create_input_source_service(id: i32, profile: DisplayProfile) -> Service {
     let keycodes = match profile.display_type {
         DisplayType::DISPLAY_TYPE_CLUSTER => vec![19, 20, 21, 22, 23],
@@ -233,8 +260,9 @@ fn create_input_source_service(id: i32, profile: DisplayProfile) -> Service {
     source.keycodes_supported = keycodes;
     if profile.input_touchscreen {
         let mut touchscreen = input_source_service::TouchScreen::new();
-        touchscreen.set_width(profile.touch_width);
-        touchscreen.set_height(profile.touch_height);
+        let (touch_width, touch_height) = touchscreen_dimensions(&profile);
+        touchscreen.set_width(touch_width);
+        touchscreen.set_height(touch_height);
         touchscreen.set_type(TouchScreenType::RESISTIVE);
         touchscreen.set_is_secondary(profile.display_type != DisplayType::DISPLAY_TYPE_MAIN);
         source.touchscreen.push(touchscreen);
@@ -257,21 +285,33 @@ pub fn add_display_services(
 
     let mut injected = Vec::new();
     for profile in display_profiles(msg, cfg) {
-        let media_service_id = next_service_id(msg);
+        let media_service_id = if profile.display_type == DisplayType::DISPLAY_TYPE_AUXILIARY {
+            // Headunit's AuxDisplayAnnouncementTest expects the auxiliary
+            // media/input channels at 14/15. Keep the input channel reserved
+            // when the preferred media channel is already occupied.
+            next_available_service_id(msg, AUX_MEDIA_SERVICE_ID, &[AUX_INPUT_SERVICE_ID])
+        } else {
+            next_service_id(msg)
+        };
         msg.services
             .push(create_media_sink_service(media_service_id, profile.clone()));
 
-        let input_service_id =
-            if profile.input_source && !has_input_display(msg, profile.display_id) {
-                let input_service_id = next_service_id(msg);
-                msg.services.push(create_input_source_service(
-                    input_service_id,
-                    profile.clone(),
-                ));
-                Some(input_service_id)
+        let input_service_id = if profile.input_source
+            && !has_input_display(msg, profile.display_id)
+        {
+            let input_service_id = if profile.display_type == DisplayType::DISPLAY_TYPE_AUXILIARY {
+                next_available_service_id(msg, AUX_INPUT_SERVICE_ID, &[])
             } else {
-                None
+                next_service_id(msg)
             };
+            msg.services.push(create_input_source_service(
+                input_service_id,
+                profile.clone(),
+            ));
+            Some(input_service_id)
+        } else {
+            None
+        };
 
         injected.push(InjectedDisplayService {
             media_service_id,
@@ -1105,6 +1145,111 @@ pub fn emulate_injected_media_packet(
 #[cfg(test)]
 mod keyframe_toggle_tests {
     use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn sdr_with_service_ids(ids: &[i32]) -> ServiceDiscoveryResponse {
+        let mut msg = ServiceDiscoveryResponse::new();
+        for id in ids {
+            let mut service = Service::new();
+            service.set_id(*id);
+            msg.services.push(service);
+        }
+        msg
+    }
+
+    fn add_aux_services(
+        existing_ids: &[i32],
+    ) -> (ServiceDiscoveryResponse, Vec<InjectedDisplayService>) {
+        let path = std::env::temp_dir().join(format!(
+            "aa-proxy-display-test-{}-{}.toml",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(
+            &path,
+            r#"
+enabled = true
+
+[[displays]]
+id = "aux-1"
+name = "Aux"
+enabled = true
+display_type = "auxiliary"
+input_source = true
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.mitm = true;
+        cfg.inject_displays_file = path.clone();
+        let mut msg = sdr_with_service_ids(existing_ids);
+        let injected = add_display_services(&mut msg, &cfg);
+        fs::remove_file(path).unwrap();
+        (msg, injected)
+    }
+
+    #[test]
+    fn auxiliary_services_use_headunit_channel_ids() {
+        let (msg, injected) = add_aux_services(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+        assert_eq!(injected.len(), 1);
+        assert_eq!(injected[0].media_service_id, AUX_MEDIA_SERVICE_ID);
+        assert_eq!(injected[0].input_service_id, Some(AUX_INPUT_SERVICE_ID));
+        assert_eq!(
+            msg.services
+                .iter()
+                .map(|service| service.id())
+                .collect::<Vec<_>>(),
+            vec![
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                AUX_MEDIA_SERVICE_ID,
+                AUX_INPUT_SERVICE_ID
+            ]
+        );
+    }
+
+    #[test]
+    fn auxiliary_service_ids_fall_back_without_collisions() {
+        let (msg, injected) = add_aux_services(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15]);
+
+        assert_eq!(injected[0].media_service_id, 16);
+        assert_eq!(injected[0].input_service_id, Some(17));
+        assert_eq!(
+            msg.services
+                .iter()
+                .map(|service| service.id())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15, 16, 17]
+        );
+    }
+
+    #[test]
+    fn auxiliary_media_fallback_preserves_free_input_channel() {
+        let (msg, injected) = add_aux_services(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 14]);
+
+        assert_eq!(injected[0].media_service_id, 16);
+        assert_eq!(injected[0].input_service_id, Some(AUX_INPUT_SERVICE_ID));
+        assert_eq!(
+            msg.services
+                .iter()
+                .map(|service| service.id())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 16, AUX_INPUT_SERVICE_ID]
+        );
+    }
 
     fn notification_payload(focus: VideoFocusMode) -> Vec<u8> {
         let mut pkt = Packet {
@@ -1152,8 +1297,6 @@ mod keyframe_toggle_tests {
             stable_content_insets: None,
             density: 180,
             viewing_distance: 100,
-            touch_width: 1280,
-            touch_height: 720,
             input_touchscreen: false,
             input_source: true,
         };
@@ -1166,6 +1309,30 @@ mod keyframe_toggle_tests {
         assert_eq!(margins.right(), 330);
         assert_eq!(margins.top(), 350);
         assert_eq!(margins.bottom(), 350);
+    }
+
+    #[test]
+    fn touchscreen_config_uses_content_dimensions_after_margins() {
+        let profile = DisplayProfile {
+            inject_display_id: "aux-1".to_string(),
+            display_type: DisplayType::DISPLAY_TYPE_AUXILIARY,
+            display_id: 2,
+            codec_resolution: VideoCodecResolutionType::VIDEO_1920x1080,
+            frame_rate: VideoFrameRateType::VIDEO_FPS_30,
+            initial_content_keycode: Some(KeyCode::KEYCODE_NAVIGATION),
+            width_margin: 660,
+            height_margin: 700,
+            content_insets: None,
+            stable_content_insets: None,
+            density: 160,
+            viewing_distance: 300,
+            input_touchscreen: true,
+            input_source: true,
+        };
+        let service = create_input_source_service(10, profile);
+        let touchscreen = &service.input_source_service.touchscreen[0];
+        assert_eq!(touchscreen.width(), 1260);
+        assert_eq!(touchscreen.height(), 380);
     }
 
     #[test]

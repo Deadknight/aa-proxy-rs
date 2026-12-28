@@ -281,6 +281,44 @@ crop must exactly match the DRM mode; mismatches produce a black HDMI frame and 
 HDMI output was not physically tested in this environment; a Raspberry Pi and HDMI display are
 required for hardware verification.
 
+For multiple physical outputs, add an `outputs` table to the same `inject-displays.toml` file.
+Each enabled entry selects one DRM connector explicitly and maps it to an injected display
+profile. Existing `hdmi_output_*` settings remain the fallback when `outputs` is empty:
+
+```toml
+[[outputs]]
+id = "hdmi-1"
+enabled = true
+device = "/dev/dri/card0"
+connector = "HDMI-A-1"
+display = "cluster-1"
+rotation = 270
+scaling = true
+crop_enabled = false
+
+[[outputs]]
+id = "dsi-1"
+enabled = true
+device = "/dev/dri/card0"
+connector = "DSI-1"
+display = "auxiliary-1"
+rotation = 0
+scaling = true
+touch_enabled = true
+touch_device = "/dev/input/event2"
+touch_width = 1280
+touch_height = 720
+touch_rotation = 0     # clockwise USB touch-coordinate rotation; independent of DRM rotation
+```
+
+`touch_enabled` reads the configured USB evdev device and sends AA `InputReport` touch events
+to the mapped injected display input-source channel. The injected profile must have
+`input_source = true` and `input_touchscreen = true`; the advertised touchscreen dimensions
+always match the profile's negotiated video resolution. Physical coordinates are clamped,
+then transformed by `touch_rotation` (default `0`), the selected output crop, and the DRM
+scanout `rotation` into full source-video pixel coordinates. Output changes apply after the
+next Android Auto reconnect.
+
 The Raspberry Pi Zero W and Raspberry Pi 5 images do not include the codec driver.
 
 The V4L2 hardware encoder uses a fixed bitrate (4 Mbps) and does not use `h264_encoder_qp` (the CVI encoder uses a fixed QP taken from `h264_encoder_qp`, see above); a single slow hardware frame is dropped, and the software codec takes over only after repeated or fatal hardware errors.
