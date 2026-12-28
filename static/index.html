@@ -14,7 +14,6 @@
   </head>
 
   <body>
-    <button type="button" id="mobile-nav-toggle" class="mobile-nav-toggle" aria-controls="action-rail" aria-expanded="false" aria-label="Open navigation" title="Navigation">☰ <span>Menu</span></button>
     <nav id="action-rail" class="action-rail" aria-label="Dashboard navigation">
       <button type="button" class="rail-btn page-tab is-active" id="page-nav-config" data-page="config" data-label="Configuration" aria-label="Configuration" aria-pressed="true">⚙️</button>
       <button type="button" class="rail-btn page-tab" id="page-nav-hdmi" data-page="hdmi" data-label="HDMI Output" aria-label="HDMI Output" aria-pressed="false">📺</button>
@@ -25,7 +24,6 @@
       <button type="button" class="rail-btn page-tab" id="page-nav-display-injection" data-page="display-injection" data-label="Display Injection" aria-label="Display Injection" aria-pressed="false">🖧</button>
       <button type="button" class="rail-btn page-tab" id="page-nav-console" data-page="console" data-label="Console Logs" aria-label="Console Logs" aria-pressed="false">▤</button>
     </nav>
-    <div class="mobile-nav-scrim" id="mobile-nav-scrim" aria-hidden="true"></div>
     <button type="button" id="utility-toggle" class="utility-toggle" aria-controls="utility-rail" aria-expanded="false" aria-label="Open tools" title="Tools">☰ <span>Tools</span></button>
     <div class="utility-scrim" id="utility-scrim" aria-hidden="true"></div>
     <aside class="utility-rail" id="utility-rail" aria-label="Utility tools">
@@ -2331,82 +2329,35 @@
       }
     </script>
     <script>
-      // Mobile page navigation and the right-hand tools rail are independent
-      // drawers so neither consumes a narrow phone viewport.
+      // Right-hand tools rail: fixed on desktop and a toggleable panel on mobile.
       document.addEventListener('DOMContentLoaded', () => {
         const toggle = document.getElementById('utility-toggle');
         const panel = document.getElementById('utility-rail');
         const scrim = document.getElementById('utility-scrim');
-        const navToggle = document.getElementById('mobile-nav-toggle');
-        const nav = document.getElementById('action-rail');
-        const navScrim = document.getElementById('mobile-nav-scrim');
         const mobile = window.matchMedia('(max-width: 900px)');
         const close = () => {
           panel.classList.remove('is-open');
           scrim.classList.remove('is-open');
-          toggle.setAttribute('aria-expanded', 'false');
-          toggle.setAttribute('aria-label', 'Open tools');
+          toggle.setAttribute('aria-expanded','false');
+          toggle.setAttribute('aria-label','Open tools');
           if (mobile.matches) panel.inert = true;
         };
-        const closeNav = () => {
-          nav.classList.remove('is-open');
-          navScrim.classList.remove('is-open');
-          navToggle.setAttribute('aria-expanded', 'false');
-          navToggle.setAttribute('aria-label', 'Open navigation');
-          if (mobile.matches) nav.inert = true;
-        };
         const sync = () => {
-          if (mobile.matches) {
-            close();
-            closeNav();
-          } else {
-            panel.inert = false;
-            nav.inert = false;
-            panel.classList.remove('is-open');
-            scrim.classList.remove('is-open');
-            nav.classList.remove('is-open');
-            navScrim.classList.remove('is-open');
-          }
+          if (mobile.matches) close();
+          else { panel.inert = false; panel.classList.remove('is-open'); scrim.classList.remove('is-open'); }
         };
         toggle.addEventListener('click', () => {
           if (!mobile.matches) return;
-          closeNav();
-          if (panel.classList.contains('is-open')) {
-            close();
-            return;
-          }
+          if (panel.classList.contains('is-open')) { close(); return; }
           panel.inert = false;
           panel.classList.add('is-open');
           scrim.classList.add('is-open');
-          toggle.setAttribute('aria-expanded', 'true');
-          toggle.setAttribute('aria-label', 'Close tools');
-        });
-        navToggle.addEventListener('click', () => {
-          if (!mobile.matches) return;
-          close();
-          if (nav.classList.contains('is-open')) {
-            closeNav();
-            return;
-          }
-          nav.inert = false;
-          nav.classList.add('is-open');
-          navScrim.classList.add('is-open');
-          navToggle.setAttribute('aria-expanded', 'true');
-          navToggle.setAttribute('aria-label', 'Close navigation');
+          toggle.setAttribute('aria-expanded','true');
+          toggle.setAttribute('aria-label','Close tools');
         });
         scrim.addEventListener('click', close);
-        navScrim.addEventListener('click', closeNav);
-        document.addEventListener('keydown', (event) => {
-          if (event.key !== 'Escape') return;
-          close();
-          closeNav();
-        });
-        document.querySelectorAll('.page-tab, #utility-rail .rail-btn').forEach(btn => btn.addEventListener('click', () => {
-          if (mobile.matches) {
-            close();
-            closeNav();
-          }
-        }));
+        document.addEventListener('keydown', (event) => { if (event.key === 'Escape') close(); });
+        document.querySelectorAll('.page-tab, #utility-rail .rail-btn').forEach(btn => btn.addEventListener('click', () => { if (mobile.matches) close(); }));
         if (mobile.addEventListener) mobile.addEventListener('change', sync);
         else mobile.addListener(sync);
         for (const btn of panel.querySelectorAll('[data-label]')) btn.title = btn.dataset.label;
