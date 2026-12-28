@@ -295,6 +295,15 @@ fn profile_for_output<'a>(
     })
 }
 
+fn touch_channel_for_output(
+    profile: Option<&InjectDisplayProfile>,
+    display: &str,
+    input_channels: &HashMap<String, u8>,
+) -> Option<u8> {
+    profile
+        .and_then(|profile| input_channels.get(&profile.id).copied())
+        .or_else(|| input_channels.get(display).copied())
+}
 pub(crate) struct TouchTimestampState {
     latest: AtomicU64,
 }
@@ -370,12 +379,14 @@ pub(crate) fn spawn_for_session(
         })
         .filter_map(|output| {
             let profile = profile_for_output(&file.displays, &output.display);
-            let channel = profile
-                .and_then(|profile| input_channels.get(&profile.id).copied())
-                .or_else(|| input_channels.get(&output.display).copied());
+            let channel = touch_channel_for_output(
+                profile,
+                &output.display,
+                &input_channels,
+            );
             let Some(channel) = channel else {
                 warn!(
-                    "{} output={} touch device={} has no injected input-source channel for display={}",
+                    "{} output={} touch device={} has no compatible input-source channel for display={}",
                     NAME,
                     output.id,
                     output.touch_device.display(),
@@ -661,6 +672,37 @@ mod tests {
     use crate::mitm::{ENCRYPTED, FRAME_TYPE_FIRST, FRAME_TYPE_LAST};
     use evdev::EventType;
     use protobuf::Message;
+    use std::collections::HashMap;
+
+    #[test]
+    fn secondary_touch_uses_matching_input_channel() {
+        let mut profile = InjectDisplayProfile::default();
+        profile.id = "aux-1".to_string();
+        profile.display_type = DisplayType::DISPLAY_TYPE_AUXILIARY;
+        let input_channels = HashMap::from([("aux-1".to_string(), 0x0f)]);
+
+        assert_eq!(
+            super::touch_channel_for_output(Some(&profile), "aux-1", &input_channels,),
+            Some(0x0f)
+        );
+        assert_eq!(
+            super::touch_channel_for_output(None, "auxiliary", &input_channels),
+            None
+        );
+    }
+
+    #[test]
+    fn main_touch_keeps_injected_input_channel() {
+        let mut profile = InjectDisplayProfile::default();
+        profile.id = "main-1".to_string();
+        profile.display_type = DisplayType::DISPLAY_TYPE_MAIN;
+        let input_channels = HashMap::from([("main-1".to_string(), 0x0a)]);
+
+        assert_eq!(
+            super::touch_channel_for_output(Some(&profile), "main-1", &input_channels),
+            Some(0x0a)
+        );
+    }
 
     #[test]
     fn touch_timestamp_state_falls_back_before_hu_watermark() {

@@ -312,12 +312,12 @@ touch_rotation = 0     # clockwise USB touch-coordinate rotation; independent of
 ```
 
 `touch_enabled` reads the configured USB evdev device and sends AA `InputReport` touch events
-to the mapped injected display input-source channel. The injected profile must have
-`input_source = true` and `input_touchscreen = true`; the advertised touchscreen dimensions
-always match the profile's negotiated video resolution. Physical coordinates are clamped,
-then transformed by `touch_rotation` (default `0`), the selected output crop, and the DRM
-scanout `rotation` into full source-video pixel coordinates. Output changes apply after the
-next Android Auto reconnect.
+to the matched injected display input-source channel. The injected profile must have
+`input_source = true` and `input_touchscreen = true`; secondary input services advertise a
+secondary touchscreen with the matched `display_id`. Physical coordinates are clamped, then
+transformed by `touch_rotation` (default `0`), the selected output crop, and the DRM scanout
+`rotation` into source-video content coordinates. Output changes apply after the next Android Auto
+reconnect.
 
 The Raspberry Pi Zero W and Raspberry Pi 5 images do not include the codec driver.
 

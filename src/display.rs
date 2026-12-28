@@ -1319,7 +1319,7 @@ input_source = true
             display_id: 2,
             codec_resolution: VideoCodecResolutionType::VIDEO_1920x1080,
             frame_rate: VideoFrameRateType::VIDEO_FPS_30,
-            initial_content_keycode: Some(KeyCode::KEYCODE_NAVIGATION),
+            initial_content_keycode: None,
             width_margin: 660,
             height_margin: 700,
             content_insets: None,
@@ -1333,6 +1333,37 @@ input_source = true
         let touchscreen = &service.input_source_service.touchscreen[0];
         assert_eq!(touchscreen.width(), 1260);
         assert_eq!(touchscreen.height(), 380);
+    }
+
+    #[test]
+    fn secondary_input_source_service_advertises_matched_touchscreen() {
+        let profile = DisplayProfile {
+            inject_display_id: "aux-1".to_string(),
+            display_type: DisplayType::DISPLAY_TYPE_AUXILIARY,
+            display_id: 2,
+            codec_resolution: VideoCodecResolutionType::VIDEO_1280x720,
+            frame_rate: VideoFrameRateType::VIDEO_FPS_30,
+            initial_content_keycode: Some(KeyCode::KEYCODE_NAVIGATION),
+            width_margin: 0,
+            height_margin: 0,
+            content_insets: None,
+            stable_content_insets: None,
+            density: 160,
+            viewing_distance: 300,
+            input_touchscreen: true,
+            input_source: true,
+        };
+        let service = create_input_source_service(10, profile);
+        let source = service.input_source_service.as_ref().unwrap();
+        assert_eq!(source.display_id(), 2);
+        assert_eq!(
+            source.keycodes_supported,
+            vec![3, 4, 5, 6, 84, 85, 87, 88, 126, 127, 65537, 65538, 65540]
+        );
+        assert_eq!(source.touchscreen.len(), 1);
+        assert!(source.touchscreen[0].is_secondary());
+        assert_eq!(source.touchscreen[0].width(), 1280);
+        assert_eq!(source.touchscreen[0].height(), 720);
     }
 
     #[test]
