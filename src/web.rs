@@ -444,8 +444,12 @@ fn render_field(key: &str, val: &ConfigValue, html: &mut String) {
         "select" => render_single_select(key, val.typ.as_str(), val.values.as_deref()),
         "boolean" => format!(r#"<input type="checkbox" role="switch" id="{key}" />"#),
         t if has_options => render_single_select(key, t, val.values.as_deref()),
-        "integer" | "number" => format!(r#"<input type="number" id="{key}" />"#),
-        "float" => format!(r#"<input type="number" step="any" id="{key}" />"#),
+        "integer" => format!(
+            r#"<input type="number" step="1" inputmode="numeric" id="{key}" />"#
+        ),
+        "number" | "float" => format!(
+            r#"<input type="number" step="any" inputmode="decimal" id="{key}" />"#
+        ),
         "string" => format!(r#"<input type="text" id="{key}" />"#),
         _ => format!(r#"<input type="text" id="{key}" />"#),
     };
@@ -3343,10 +3347,22 @@ mod tests {
                 ..ConfigValue::default()
             },
         );
+        section.values.insert(
+            "wifi_channel".to_string(),
+            ConfigValue {
+                typ: "integer".to_string(),
+                ..ConfigValue::default()
+            },
+        );
         let html = render_config_values(&ConfigJson {
             titles: vec![section],
         });
-        assert!(html.contains(r#"<input type="number" id="hdmi_output_crop_x" />"#));
+        assert!(html.contains(
+            r#"<input type="number" step="any" inputmode="decimal" id="hdmi_output_crop_x" />"#
+        ));
+        assert!(html.contains(
+            r#"<input type="number" step="1" inputmode="numeric" id="wifi_channel" />"#
+        ));
     }
 
     #[test]
