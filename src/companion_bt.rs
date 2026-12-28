@@ -19,7 +19,7 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::WriteHalf;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 const NAME: &str = "<i><bright-black> companion_bt: </>";
 const COMPANION_RFCOMM_CHANNEL: u16 = 23;
@@ -434,370 +434,394 @@ async fn handle_client(stream: Stream, state: AppState) -> Result<()> {
         }
     }
 
-    spawn_event_forwarder(writer.clone(), subscriptions.clone(), state.clone());
+    let event_forwarder_failed = Arc::new(Notify::new());
+    let event_forwarder = spawn_event_forwarder(
+        writer.clone(),
+        subscriptions.clone(),
+        state.clone(),
+        event_forwarder_failed.clone(),
+    );
 
-    loop {
-        let frame = read_frame(&mut reader).await?;
+    let result = async {
+        loop {
+            let frame = tokio::select! {
+                frame = read_frame(&mut reader) => frame?,
+                _ = event_forwarder_failed.notified() => {
+                    return Err("event forwarder failed; closing connection".into());
+                }
+            };
 
-        match frame.op {
-            COMPANION_OP_AUTH_STATUS => {
-                let payload = auth.status_payload()?;
-                write_json_frame(
-                    writer.clone(),
-                    COMPANION_OP_AUTH_STATUS_REPLY,
-                    frame.request_id,
-                    &payload,
-                )
-                .await?;
-                continue;
-            }
-            COMPANION_OP_AUTH_RESPONSE => {
-                if !auth.required {
-                    auth.authenticated = true;
+            match frame.op {
+                COMPANION_OP_AUTH_STATUS => {
+                    let payload = auth.status_payload()?;
                     write_json_frame(
                         writer.clone(),
-                        COMPANION_OP_AUTH_OK,
+                        COMPANION_OP_AUTH_STATUS_REPLY,
                         frame.request_id,
-                        &AuthOkPayload {
-                            ok: true,
-                            message: "auth not required",
-                        },
+                        &payload,
                     )
                     .await?;
                     continue;
                 }
-
-                if !auth.configured() {
-                    write_error(
-                        writer.clone(),
-                        frame.request_id,
-                        "BT auth token is not configured; use AUTH_SET_TOKEN provisioning"
-                            .to_string(),
-                    )
-                    .await?;
-                    continue;
-                }
-
-                let payload: AuthResponsePayload = match serde_json::from_slice(&frame.payload) {
-                    Ok(payload) => payload,
-                    Err(e) => {
-                        write_error(
+                COMPANION_OP_AUTH_RESPONSE => {
+                    if !auth.required {
+                        auth.authenticated = true;
+                        write_json_frame(
                             writer.clone(),
+                            COMPANION_OP_AUTH_OK,
                             frame.request_id,
-                            format!("invalid auth response payload: {e}"),
+                            &AuthOkPayload {
+                                ok: true,
+                                message: "auth not required",
+                            },
                         )
                         .await?;
                         continue;
                     }
-                };
 
-                let Some(server_nonce) = auth.server_nonce.as_ref() else {
-                    write_error(
-                        writer.clone(),
-                        frame.request_id,
-                        "auth challenge was not requested".to_string(),
-                    )
-                    .await?;
-                    continue;
-                };
-                let client_nonce = match BASE64_STANDARD.decode(payload.client_nonce.as_bytes()) {
-                    Ok(nonce) => nonce,
-                    Err(e) => {
+                    if !auth.configured() {
                         write_error(
                             writer.clone(),
                             frame.request_id,
-                            format!("invalid client_nonce: {e}"),
+                            "BT auth token is not configured; use AUTH_SET_TOKEN provisioning"
+                                .to_string(),
                         )
                         .await?;
                         continue;
                     }
-                };
-                let response = match BASE64_STANDARD.decode(payload.response.as_bytes()) {
-                    Ok(response) => response,
-                    Err(e) => {
-                        write_error(
-                            writer.clone(),
-                            frame.request_id,
-                            format!("invalid auth response: {e}"),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let expected = hmac_sha256(
-                    auth.token.as_bytes(),
-                    &companion_auth_message(server_nonce, &client_nonce),
-                );
 
-                if constant_time_eq(&response, &expected) {
-                    auth.authenticated = true;
-                    info!("{} auth: HMAC authentication succeeded", NAME);
-                    write_json_frame(
-                        writer.clone(),
-                        COMPANION_OP_AUTH_OK,
-                        frame.request_id,
-                        &AuthOkPayload {
-                            ok: true,
-                            message: "authenticated",
-                        },
-                    )
-                    .await?;
-                } else {
-                    warn!(
-                        "{} auth: HMAC authentication failed; closing connection",
-                        NAME
-                    );
-                    write_error(
-                        writer.clone(),
-                        frame.request_id,
-                        "authentication failed".to_string(),
-                    )
-                    .await?;
-                    return Err("authentication failed".into());
-                }
-                continue;
-            }
-            COMPANION_OP_AUTH_SET_TOKEN => {
-                if !auth.required {
-                    write_error(
-                        writer.clone(),
-                        frame.request_id,
-                        "BT auth is not required".to_string(),
-                    )
-                    .await?;
-                    continue;
-                }
-                if auth.configured() && !auth.authenticated {
-                    write_error(
-                        writer.clone(),
-                        frame.request_id,
-                        "BT auth token is already configured; authenticate before changing it"
-                            .to_string(),
-                    )
-                    .await?;
-                    continue;
-                }
-
-                let payload: AuthSetTokenPayload = match serde_json::from_slice(&frame.payload) {
-                    Ok(payload) => payload,
-                    Err(e) => {
-                        write_error(
-                            writer.clone(),
-                            frame.request_id,
-                            format!("invalid set-token payload: {e}"),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let token = match validate_auth_token(&payload.token) {
-                    Ok(token) => token,
-                    Err(e) => {
-                        write_error(
-                            writer.clone(),
-                            frame.request_id,
-                            format!("invalid auth token: {e}"),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-
-                {
-                    let mut cfg = state.config.write().await;
-                    cfg.companion_bt_auth_token = token.clone();
-                    cfg.save(state.config_file.as_ref().clone());
-                }
-                auth.token = token;
-                auth.server_nonce = Some(random_bytes(AUTH_NONCE_LEN));
-                auth.authenticated = true;
-                info!(
-                    "{} auth: companion BT auth token provisioned and saved",
-                    NAME
-                );
-                write_json_frame(
-                    writer.clone(),
-                    COMPANION_OP_AUTH_OK,
-                    frame.request_id,
-                    &AuthOkPayload {
-                        ok: true,
-                        message: "token provisioned",
-                    },
-                )
-                .await?;
-                continue;
-            }
-            _ => {}
-        }
-
-        if !auth.authenticated {
-            write_error(
-                writer.clone(),
-                frame.request_id,
-                "BT auth required before using companion commands".to_string(),
-            )
-            .await?;
-            continue;
-        }
-
-        match frame.op {
-            COMPANION_OP_PING => {
-                write_json_frame(
-                    writer.clone(),
-                    COMPANION_OP_PONG,
-                    frame.request_id,
-                    &StatusPayload {
-                        ready: true,
-                        transport: "bt",
-                        version: COMPANION_APP_VERSION,
-                    },
-                )
-                .await?;
-            }
-            COMPANION_OP_GET_STATUS => {
-                write_json_frame(
-                    writer.clone(),
-                    COMPANION_OP_STATUS,
-                    frame.request_id,
-                    &StatusPayload {
-                        ready: true,
-                        transport: "bt",
-                        version: COMPANION_APP_VERSION,
-                    },
-                )
-                .await?;
-            }
-            COMPANION_OP_ECHO => {
-                write_raw_frame(
-                    writer.clone(),
-                    COMPANION_OP_ECHO_REPLY,
-                    frame.request_id,
-                    frame.payload,
-                )
-                .await?;
-            }
-            COMPANION_OP_REST_CALL | COMPANION_OP_REST_CALL_SYNC => {
-                let req: CompanionHttpRequest = match serde_json::from_slice(&frame.payload) {
-                    Ok(req) => req,
-                    Err(e) => {
-                        write_error(
-                            writer.clone(),
-                            frame.request_id,
-                            format!("invalid REST payload: {e}"),
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-
-                let response =
-                    match tokio::task::spawn_blocking(move || dispatch_companion_http(req)).await {
-                        Ok(response) => response,
+                    let payload: AuthResponsePayload = match serde_json::from_slice(&frame.payload)
+                    {
+                        Ok(payload) => payload,
                         Err(e) => {
                             write_error(
                                 writer.clone(),
                                 frame.request_id,
-                                format!("REST task failed: {e}"),
+                                format!("invalid auth response payload: {e}"),
                             )
                             .await?;
                             continue;
                         }
                     };
 
-                write_json_frame(
-                    writer.clone(),
-                    COMPANION_OP_REST_CALL_RESULT,
-                    frame.request_id,
-                    &response,
-                )
-                .await?;
-            }
-            COMPANION_OP_SUBSCRIBE_TOPIC_EVENT => {
-                let payload: TopicPayload = match serde_json::from_slice(&frame.payload) {
-                    Ok(payload) => payload,
-                    Err(e) => {
+                    let Some(server_nonce) = auth.server_nonce.as_ref() else {
                         write_error(
                             writer.clone(),
                             frame.request_id,
-                            format!("invalid subscribe payload: {e}"),
+                            "auth challenge was not requested".to_string(),
+                        )
+                        .await?;
+                        continue;
+                    };
+                    let client_nonce = match BASE64_STANDARD.decode(payload.client_nonce.as_bytes())
+                    {
+                        Ok(nonce) => nonce,
+                        Err(e) => {
+                            write_error(
+                                writer.clone(),
+                                frame.request_id,
+                                format!("invalid client_nonce: {e}"),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                    let response = match BASE64_STANDARD.decode(payload.response.as_bytes()) {
+                        Ok(response) => response,
+                        Err(e) => {
+                            write_error(
+                                writer.clone(),
+                                frame.request_id,
+                                format!("invalid auth response: {e}"),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                    let expected = hmac_sha256(
+                        auth.token.as_bytes(),
+                        &companion_auth_message(server_nonce, &client_nonce),
+                    );
+
+                    if constant_time_eq(&response, &expected) {
+                        auth.authenticated = true;
+                        info!("{} auth: HMAC authentication succeeded", NAME);
+                        write_json_frame(
+                            writer.clone(),
+                            COMPANION_OP_AUTH_OK,
+                            frame.request_id,
+                            &AuthOkPayload {
+                                ok: true,
+                                message: "authenticated",
+                            },
+                        )
+                        .await?;
+                    } else {
+                        warn!(
+                            "{} auth: HMAC authentication failed; closing connection",
+                            NAME
+                        );
+                        write_error(
+                            writer.clone(),
+                            frame.request_id,
+                            "authentication failed".to_string(),
+                        )
+                        .await?;
+                        return Err("authentication failed".into());
+                    }
+                    continue;
+                }
+                COMPANION_OP_AUTH_SET_TOKEN => {
+                    if !auth.required {
+                        write_error(
+                            writer.clone(),
+                            frame.request_id,
+                            "BT auth is not required".to_string(),
                         )
                         .await?;
                         continue;
                     }
-                };
-                subscriptions.lock().await.insert(payload.topic.clone());
-                write_raw_frame(
-                    writer.clone(),
-                    COMPANION_OP_STATUS,
-                    frame.request_id,
-                    b"{\"status\":1}".to_vec(),
-                )
-                .await?;
-            }
-            COMPANION_OP_UNSUBSCRIBE_TOPIC_EVENT => {
-                let payload: TopicPayload = match serde_json::from_slice(&frame.payload) {
-                    Ok(payload) => payload,
-                    Err(e) => {
+                    if auth.configured() && !auth.authenticated {
                         write_error(
                             writer.clone(),
                             frame.request_id,
-                            format!("invalid unsubscribe payload: {e}"),
+                            "BT auth token is already configured; authenticate before changing it"
+                                .to_string(),
                         )
                         .await?;
                         continue;
                     }
-                };
-                subscriptions.lock().await.remove(&payload.topic);
-                write_raw_frame(
-                    writer.clone(),
-                    COMPANION_OP_STATUS,
-                    frame.request_id,
-                    b"{\"status\":1}".to_vec(),
-                )
-                .await?;
-            }
-            COMPANION_OP_ON_SCRIPT_EVENT => {
-                let payload: TopicEventPayload = match serde_json::from_slice(&frame.payload) {
-                    Ok(payload) => payload,
-                    Err(e) => {
-                        write_error(
-                            writer.clone(),
-                            frame.request_id,
-                            format!("invalid script event payload: {e}"),
-                        )
-                        .await?;
-                        continue;
+
+                    let payload: AuthSetTokenPayload = match serde_json::from_slice(&frame.payload)
+                    {
+                        Ok(payload) => payload,
+                        Err(e) => {
+                            write_error(
+                                writer.clone(),
+                                frame.request_id,
+                                format!("invalid set-token payload: {e}"),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                    let token = match validate_auth_token(&payload.token) {
+                        Ok(token) => token,
+                        Err(e) => {
+                            write_error(
+                                writer.clone(),
+                                frame.request_id,
+                                format!("invalid auth token: {e}"),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+
+                    {
+                        let mut cfg = state.config.write().await;
+                        cfg.companion_bt_auth_token = token.clone();
+                        cfg.save(state.config_file.as_ref().clone());
                     }
-                };
-                let _ = state.ws_event_tx.send(ServerEvent {
-                    topic: payload.topic,
-                    payload: payload.payload,
-                });
-                write_raw_frame(
-                    writer.clone(),
-                    COMPANION_OP_STATUS,
-                    frame.request_id,
-                    b"{\"status\":1}".to_vec(),
-                )
-                .await?;
+                    auth.token = token;
+                    auth.server_nonce = Some(random_bytes(AUTH_NONCE_LEN));
+                    auth.authenticated = true;
+                    info!(
+                        "{} auth: companion BT auth token provisioned and saved",
+                        NAME
+                    );
+                    write_json_frame(
+                        writer.clone(),
+                        COMPANION_OP_AUTH_OK,
+                        frame.request_id,
+                        &AuthOkPayload {
+                            ok: true,
+                            message: "token provisioned",
+                        },
+                    )
+                    .await?;
+                    continue;
+                }
+                _ => {}
             }
-            _ => {
+
+            if !auth.authenticated {
                 write_error(
                     writer.clone(),
                     frame.request_id,
-                    format!("unknown op 0x{:02x}", frame.op),
+                    "BT auth required before using companion commands".to_string(),
                 )
                 .await?;
+                continue;
+            }
+
+            match frame.op {
+                COMPANION_OP_PING => {
+                    write_json_frame(
+                        writer.clone(),
+                        COMPANION_OP_PONG,
+                        frame.request_id,
+                        &StatusPayload {
+                            ready: true,
+                            transport: "bt",
+                            version: COMPANION_APP_VERSION,
+                        },
+                    )
+                    .await?;
+                }
+                COMPANION_OP_GET_STATUS => {
+                    write_json_frame(
+                        writer.clone(),
+                        COMPANION_OP_STATUS,
+                        frame.request_id,
+                        &StatusPayload {
+                            ready: true,
+                            transport: "bt",
+                            version: COMPANION_APP_VERSION,
+                        },
+                    )
+                    .await?;
+                }
+                COMPANION_OP_ECHO => {
+                    write_raw_frame(
+                        writer.clone(),
+                        COMPANION_OP_ECHO_REPLY,
+                        frame.request_id,
+                        frame.payload,
+                    )
+                    .await?;
+                }
+                COMPANION_OP_REST_CALL | COMPANION_OP_REST_CALL_SYNC => {
+                    let req: CompanionHttpRequest = match serde_json::from_slice(&frame.payload) {
+                        Ok(req) => req,
+                        Err(e) => {
+                            write_error(
+                                writer.clone(),
+                                frame.request_id,
+                                format!("invalid REST payload: {e}"),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+
+                    let response =
+                        match tokio::task::spawn_blocking(move || dispatch_companion_http(req))
+                            .await
+                        {
+                            Ok(response) => response,
+                            Err(e) => {
+                                write_error(
+                                    writer.clone(),
+                                    frame.request_id,
+                                    format!("REST task failed: {e}"),
+                                )
+                                .await?;
+                                continue;
+                            }
+                        };
+
+                    write_json_frame(
+                        writer.clone(),
+                        COMPANION_OP_REST_CALL_RESULT,
+                        frame.request_id,
+                        &response,
+                    )
+                    .await?;
+                }
+                COMPANION_OP_SUBSCRIBE_TOPIC_EVENT => {
+                    let payload: TopicPayload = match serde_json::from_slice(&frame.payload) {
+                        Ok(payload) => payload,
+                        Err(e) => {
+                            write_error(
+                                writer.clone(),
+                                frame.request_id,
+                                format!("invalid subscribe payload: {e}"),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                    subscriptions.lock().await.insert(payload.topic.clone());
+                    write_raw_frame(
+                        writer.clone(),
+                        COMPANION_OP_STATUS,
+                        frame.request_id,
+                        b"{\"status\":1}".to_vec(),
+                    )
+                    .await?;
+                }
+                COMPANION_OP_UNSUBSCRIBE_TOPIC_EVENT => {
+                    let payload: TopicPayload = match serde_json::from_slice(&frame.payload) {
+                        Ok(payload) => payload,
+                        Err(e) => {
+                            write_error(
+                                writer.clone(),
+                                frame.request_id,
+                                format!("invalid unsubscribe payload: {e}"),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                    subscriptions.lock().await.remove(&payload.topic);
+                    write_raw_frame(
+                        writer.clone(),
+                        COMPANION_OP_STATUS,
+                        frame.request_id,
+                        b"{\"status\":1}".to_vec(),
+                    )
+                    .await?;
+                }
+                COMPANION_OP_ON_SCRIPT_EVENT => {
+                    let payload: TopicEventPayload = match serde_json::from_slice(&frame.payload) {
+                        Ok(payload) => payload,
+                        Err(e) => {
+                            write_error(
+                                writer.clone(),
+                                frame.request_id,
+                                format!("invalid script event payload: {e}"),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                    let _ = state.ws_event_tx.send(ServerEvent {
+                        topic: payload.topic,
+                        payload: payload.payload,
+                    });
+                    write_raw_frame(
+                        writer.clone(),
+                        COMPANION_OP_STATUS,
+                        frame.request_id,
+                        b"{\"status\":1}".to_vec(),
+                    )
+                    .await?;
+                }
+                _ => {
+                    write_error(
+                        writer.clone(),
+                        frame.request_id,
+                        format!("unknown op 0x{:02x}", frame.op),
+                    )
+                    .await?;
+                }
             }
         }
     }
+    .await;
+
+    event_forwarder.abort();
+    let _ = event_forwarder.await;
+    result
 }
 
 fn spawn_event_forwarder(
     writer: SharedWriter,
     subscriptions: Arc<Mutex<HashSet<String>>>,
     state: AppState,
-) {
+    event_forwarder_failed: Arc<Notify>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut rx = state.ws_event_tx.subscribe();
         loop {
@@ -825,10 +849,11 @@ fn spawn_event_forwarder(
                 write_json_frame(writer.clone(), COMPANION_OP_ON_TOPIC_EVENT, 0, &payload).await
             {
                 warn!("{} failed to forward event over BT: {}", NAME, e);
+                event_forwarder_failed.notify_one();
                 break;
             }
         }
-    });
+    })
 }
 
 async fn write_error(writer: SharedWriter, request_id: u64, error: String) -> Result<()> {
