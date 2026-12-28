@@ -127,6 +127,70 @@ pub struct UpdateConfigEntry {
     /// New value for the configuration key
     pub value: serde_json::Value,
 }
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HdmiOutputUpdate {
+    enabled: Option<bool>,
+    device: Option<String>,
+    display: Option<String>,
+    rotation: Option<u16>,
+    scaling: Option<bool>,
+    crop_enabled: Option<bool>,
+    crop_mode: Option<String>,
+    crop_x: Option<u32>,
+    crop_y: Option<u32>,
+    crop_w: Option<u32>,
+    crop_h: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct HdmiOutputResponse {
+    enabled: bool,
+    device: String,
+    display: String,
+    rotation: u16,
+    scaling: bool,
+    crop_enabled: bool,
+    crop_mode: String,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    reconnect_required: bool,
+}
+
+fn hdmi_output_response(config: &AppConfig) -> HdmiOutputResponse {
+    HdmiOutputResponse {
+        enabled: config.hdmi_output_enabled,
+        device: config.hdmi_output_device.to_string_lossy().into_owned(),
+        display: config.hdmi_output_display.clone(),
+        rotation: config.hdmi_output_rotation,
+        scaling: config.hdmi_output_scaling,
+        crop_enabled: config.hdmi_output_crop_enabled,
+        crop_mode: config.hdmi_output_crop_mode.clone(),
+        crop_x: config.hdmi_output_crop_x,
+        crop_y: config.hdmi_output_crop_y,
+        crop_w: config.hdmi_output_crop_w,
+        crop_h: config.hdmi_output_crop_h,
+        // HDMI output is configured when an Android Auto session starts, so
+        // changes take effect after reconnecting rather than immediately.
+        reconnect_required: true,
+    }
+}
+
+fn validate_hdmi_output_update(update: &HdmiOutputUpdate) -> std::result::Result<(), String> {
+    if let Some(rotation) = update.rotation {
+        if !matches!(rotation, 0 | 90 | 180 | 270) {
+            return Err("rotation must be one of 0, 90, 180, or 270".to_string());
+        }
+    }
+    if let Some(crop_mode) = &update.crop_mode {
+        if !matches!(crop_mode.as_str(), "percent" | "pixel") {
+            return Err("crop_mode must be either 'percent' or 'pixel'".to_string());
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServerEvent {
@@ -185,6 +249,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/", get(index))
         .route("/config", get(get_config).post(set_config))
         .route("/config-entry", post(update_config_entry))
+        .route("/hdmi", get(hdmi_get_handler).put(hdmi_put_handler))
         .route("/config-data", get(get_config_data))
         .route("/config-data-tree", get(get_config_data_tree))
         .route(
@@ -2475,6 +2540,81 @@ async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(cfg_json)
 }
 
+async fn hdmi_get_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().await;
+    Json(hdmi_output_response(&cfg))
+}
+
+async fn hdmi_put_handler(
+    State(state): State<Arc<AppState>>,
+    payload: std::result::Result<Json<HdmiOutputUpdate>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    let Json(update) = match payload {
+        Ok(payload) => payload,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "status": "error",
+                    "message": format!("Invalid HDMI settings JSON: {}", error),
+                })),
+            )
+                .into_response()
+        }
+    };
+
+    if let Err(message) = validate_hdmi_output_update(&update) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "error",
+                "message": message,
+            })),
+        )
+            .into_response();
+    }
+
+    let mut cfg = state.config.write().await;
+    if let Some(enabled) = update.enabled {
+        cfg.hdmi_output_enabled = enabled;
+    }
+    if let Some(device) = update.device {
+        cfg.hdmi_output_device = PathBuf::from(device);
+    }
+    if let Some(display) = update.display {
+        cfg.hdmi_output_display = display;
+    }
+    if let Some(rotation) = update.rotation {
+        cfg.hdmi_output_rotation = rotation;
+    }
+    if let Some(scaling) = update.scaling {
+        cfg.hdmi_output_scaling = scaling;
+    }
+    if let Some(crop_enabled) = update.crop_enabled {
+        cfg.hdmi_output_crop_enabled = crop_enabled;
+    }
+    if let Some(crop_mode) = update.crop_mode {
+        cfg.hdmi_output_crop_mode = crop_mode;
+    }
+    if let Some(crop_x) = update.crop_x {
+        cfg.hdmi_output_crop_x = crop_x;
+    }
+    if let Some(crop_y) = update.crop_y {
+        cfg.hdmi_output_crop_y = crop_y;
+    }
+    if let Some(crop_w) = update.crop_w {
+        cfg.hdmi_output_crop_w = crop_w;
+    }
+    if let Some(crop_h) = update.crop_h {
+        cfg.hdmi_output_crop_h = crop_h;
+    }
+
+    // AppConfig::save updates the existing TOML document, retaining unrelated
+    // configuration and avoiding the restart/reconnect action side effect.
+    cfg.save((*state.config_file).clone());
+    Json(hdmi_output_response(&cfg)).into_response()
+}
+
 async fn get_config_data(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let cfg = merged_config_json(&state).await;
     Json(cfg.to_flat_config_data())
@@ -3363,6 +3503,108 @@ mod tests {
         assert!(html.contains(
             r#"<input type="number" step="1" inputmode="numeric" id="wifi_channel" />"#
         ));
+    }
+
+    #[tokio::test]
+    async fn hdmi_api_returns_settings_shape_and_persists_partial_updates() {
+        let mut state = test_state().await;
+        let config_path = std::env::temp_dir().join(format!(
+            "aa-proxy-rs-test-hdmi-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        Arc::get_mut(&mut state).unwrap().config_file = Arc::new(config_path.clone());
+        state.config.write().await.stats_interval = 37;
+
+        let response = hdmi_get_handler(State(state.clone())).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
+        for key in [
+            "enabled",
+            "device",
+            "display",
+            "rotation",
+            "scaling",
+            "crop_enabled",
+            "crop_mode",
+            "crop_x",
+            "crop_y",
+            "crop_w",
+            "crop_h",
+            "reconnect_required",
+        ] {
+            assert!(value.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(value["reconnect_required"], true);
+
+        let response = hdmi_put_handler(
+            State(state.clone()),
+            Ok(Json(HdmiOutputUpdate {
+                enabled: Some(true),
+                rotation: Some(90),
+                crop_mode: Some("pixel".to_string()),
+                crop_x: Some(12),
+                ..HdmiOutputUpdate::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["rotation"], 90);
+        assert_eq!(value["crop_mode"], "pixel");
+        assert_eq!(value["crop_x"], 12);
+        assert_eq!(value["crop_y"], 0);
+        assert_eq!(value["reconnect_required"], true);
+
+        let cfg = state.config.read().await;
+        assert_eq!(cfg.stats_interval, 37);
+        assert_eq!(cfg.hdmi_output_device, PathBuf::from("/dev/dri/card0"));
+        assert_eq!(cfg.hdmi_output_display, "main");
+        drop(cfg);
+        let persisted = AppConfig::load(config_path.clone()).unwrap();
+        assert!(persisted.hdmi_output_enabled);
+        assert_eq!(persisted.hdmi_output_rotation, 90);
+        assert_eq!(persisted.hdmi_output_crop_mode, "pixel");
+        assert_eq!(persisted.hdmi_output_crop_x, 12);
+        assert_eq!(persisted.stats_interval, 37);
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn hdmi_api_rejects_invalid_rotation_and_crop_mode_as_json() {
+        let state = test_state().await;
+        for (update, expected_message) in [
+            (
+                HdmiOutputUpdate {
+                    rotation: Some(45),
+                    ..HdmiOutputUpdate::default()
+                },
+                "rotation must be one of 0, 90, 180, or 270",
+            ),
+            (
+                HdmiOutputUpdate {
+                    crop_mode: Some("stretch".to_string()),
+                    ..HdmiOutputUpdate::default()
+                },
+                "crop_mode must be either 'percent' or 'pixel'",
+            ),
+        ] {
+            let response = hdmi_put_handler(State(state.clone()), Ok(Json(update)))
+                .await
+                .into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let value: Value =
+                serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
+            assert_eq!(value["status"], "error");
+            assert_eq!(value["message"], expected_message);
+        }
     }
 
     #[test]

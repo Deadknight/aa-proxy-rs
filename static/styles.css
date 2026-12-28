@@ -2202,6 +2202,167 @@ html {background-color:#0a0e14;}
 .sdr-info-service summary:hover,#sdr-info-raw-panel summary:hover{color:#93eadf}
 .sdr-info-card .sdr-info-subsection h4{color:#9be2d8}
 
+/* Configuration section rail and HDMI output page. */
+.config-page-shell { position: relative; width: 100%; max-width: 1100px; }
+.config-section-nav {
+  position: fixed;
+  top: 50%;
+  right: calc(var(--rail-width) + 10px);
+  z-index: 950;
+  transform: translateY(-50%);
+  width: 28px;
+}
+.config-section-nav-list {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+.config-section-nav-item {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 6px;
+  height: 26px;
+  min-height: 26px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.6);
+  cursor: pointer;
+  position: relative;
+  box-shadow: 0 0 0 1px rgba(10, 14, 20, 0.5);
+}
+.config-section-nav-item::before {
+  content: "";
+  position: absolute;
+  inset: -3px -11px;
+  border-radius: 12px;
+  background: transparent;
+}
+.config-section-nav-item:hover,
+.config-section-nav-item:focus-visible {
+  width: 8px;
+  background: var(--accent);
+}
+.config-section-nav-item::after {
+  content: attr(data-label);
+  position: absolute;
+  right: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%) translateX(5px);
+  opacity: 0;
+  pointer-events: none;
+  white-space: nowrap;
+  color: #e6edf3;
+  background: rgba(5, 12, 22, 0.94);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 9px;
+  font-size: 0.74rem;
+  font-weight: 500;
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.42);
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+.config-section-nav-item:hover::after,
+.config-section-nav-item:focus-visible::after {
+  opacity: 1;
+  transform: translateY(-50%) translateX(0);
+}
+.config-section-nav-item[data-advanced="true"] { display: none; }
+body.show-advanced .config-section-nav-item[data-advanced="true"] { display: block; }
+.config-section-nav-item:focus-visible {
+  outline: 2px solid #74ede0;
+  outline-offset: 3px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.hdmi-page .hdmi-form { padding: 1.2rem; }
+.hdmi-page .hdmi-form select {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 0.35rem;
+  color: #f2f5f8;
+  background: rgba(5, 12, 22, 0.66);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  font-size: 16px;
+}
+.hdmi-page .hdmi-form select:focus-visible {
+  outline: 2px solid #74ede0;
+  outline-offset: 2px;
+}
+.hdmi-crop {
+  margin: 1.2rem 0 0;
+  padding: 1rem;
+  border: 1px solid rgba(20, 184, 166, 0.18);
+  border-radius: 12px;
+  background: rgba(5, 12, 22, 0.25);
+}
+.hdmi-crop legend {
+  padding: 0 0.45rem;
+  color: #e6edf3;
+  font-weight: 600;
+}
+.hdmi-crop .tool-switch-row { margin-bottom: 0.75rem; }
+.hdmi-guidance { color: #b8cbd4; max-width: 75ch; }
+
+@media (max-width: 900px) {
+  .config-section-nav {
+    position: sticky;
+    top: 80px;
+    transform: none;
+    width: 100%;
+    margin: 0 0 0.8rem;
+    padding: 0.6rem 0;
+    background: rgba(10, 14, 20, 0.92);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    z-index: 20;
+  }
+  .config-section-nav-list {
+    flex-direction: row;
+    align-items: center;
+    width: max-content;
+    min-width: 100%;
+    gap: 10px;
+    padding: 0 0.2rem;
+  }
+  .config-section-nav-item,
+  .config-section-nav-item:hover,
+  .config-section-nav-item:focus-visible {
+    width: 28px;
+    height: 6px;
+    min-height: 6px;
+    flex: 0 0 28px;
+  }
+  .config-section-nav-item::after {
+    right: auto;
+    left: 0;
+    top: calc(100% + 8px);
+    transform: translateY(-3px);
+  }
+  .config-section-nav-item::before {
+    inset: -11px -3px;
+  }
+  .config-section-nav-item:hover::after,
+  .config-section-nav-item:focus-visible::after {
+    transform: translateY(0);
+  }
+  .config-section-nav-item:focus-visible { outline-offset: 2px; }
+  .hdmi-page .hdmi-form { padding: 1rem; }
+  .hdmi-crop { padding: 0.8rem; }
+}
 /* Vector Canvas background. The editable text remains a separate HTML overlay. */
 .aa-preview-frame .aa-preview-canvas {position:absolute;inset:0;display:block;width:100%;height:100%;pointer-events:none;z-index:0;}
 .aa-preview-frame .aa-preview-guide {position:absolute;inset:4%;border:1px dashed #75f4ee;z-index:1;pointer-events:none;box-shadow:0 0 0 1px #0c171f77;}
