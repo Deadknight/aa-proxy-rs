@@ -22,7 +22,8 @@
       input_touchscreen:false,input_source:true}),
     output: {id:'',enabled:true,device:'/dev/dri/card0',connector:'',display:'main',
       rotation:0,scaling:true,crop_enabled:false,crop_mode:'percent',
-      crop_x:0,crop_y:0,crop_w:0,crop_h:0,touch_enabled:false,touch_device:'',touch_rotation:0}
+      crop_x:0,crop_y:0,crop_w:0,crop_h:0,touch_enabled:false,touch_device:'',touch_rotation:0,
+      ui_profile:''}
   };
   let state = {enabled:true,displays:[],outputs:[],file:'',requires_reconnect:true,display_id_mode:'auto_max_plus_one'};
   let media = [];
@@ -94,7 +95,8 @@
       `Device: ${output.device||'—'}`,
       `Display: ${output.display||'—'} · Rotation: ${output.rotation}°`,
       `Scaling: ${output.scaling?'Enabled':'Disabled'} · Crop: ${output.crop_enabled?`${output.crop_mode} ${output.crop_x},${output.crop_y} ${output.crop_w}×${output.crop_h}`:'Disabled'}`,
-      `Touch: ${output.touch_enabled?`${output.touch_device||'No device'} · ${output.touch_rotation}°`:'Disabled'}`
+      `Touch: ${output.touch_enabled?`${output.touch_device||'No device'} · ${output.touch_rotation}°`:'Disabled'}`,
+      `Slint UI: ${output.ui_profile||'Off'}${output.ui_profile?' (HDMI outputs only)':''}`
     ].forEach(line=>spec(details,line));
     el.append(details);
     const actions=node('div','di-card-actions');
@@ -239,6 +241,8 @@
     outputField('touch_enabled').checked=!!p.touch_enabled;
     setOutputField('touch_device',p.touch_device);
     outputField('touch_rotation').value=String(p.touch_rotation);
+    outputField('ui_profile').value=p.ui_profile||'';
+    outputField('ui_only').checked=!!p.ui_only;
     $('di-output-editor-heading').textContent=p.id?'Edit physical output':'Add physical output';
     $('di-output-editor-save').disabled=false;
     showModal('di-output-editor-overlay');outputField('id').focus();
@@ -249,7 +253,8 @@
     p.enabled=outputField('enabled').checked;
     p.device=outputField('device').value.trim();
     p.connector=outputField('connector').value.trim();
-    p.display=outputField('display').value.trim()||'main';
+    p.ui_only=outputField('ui_only').checked;
+    p.display=outputField('display').value.trim()||(p.ui_only?'':'main');
     p.rotation=Number(outputField('rotation').value);
     p.scaling=outputField('scaling').checked;
     p.crop_enabled=outputField('crop_enabled').checked;
@@ -258,6 +263,8 @@
     p.touch_enabled=outputField('touch_enabled').checked;
     p.touch_device=outputField('touch_device').value.trim();
     p.touch_rotation=Number(outputField('touch_rotation').value);
+    p.ui_profile=outputField('ui_profile').value;
+    p.ui_only=outputField('ui_only').checked;
     return p;
   }
   async function submitOutputEditor(ev){

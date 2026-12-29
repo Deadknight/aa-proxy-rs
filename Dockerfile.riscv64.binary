@@ -16,10 +16,13 @@ ARG VENDORED_OPENSSL=true
 # Keep wasm-scripting.
 # Override with e.g. --build-arg CARGO_FEATURE_FLAGS="" to build the Cargo.toml defaults.
 ARG CARGO_FEATURE_FLAGS="--no-default-features --features wasm-scripting,openssl-backend"
+# Optional Slint UI (feature slint-ui) build example:
+#   --build-arg CARGO_FEATURE_FLAGS="--no-default-features --features wasm-scripting,openssl-backend,slint-ui"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     pkg-config \
+    fonts-dejavu-core \
     gcc-riscv64-linux-gnu \
     g++-riscv64-linux-gnu \
     libc6-dev-riscv64-cross \
@@ -30,6 +33,7 @@ RUN rustup target add riscv64gc-unknown-linux-gnu
 WORKDIR /usr/src/app
 
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY ui ./ui
 
 # The default Cargo.toml links the OpenSSL from the target sysroot (what Buildroot wants).
 # These containers have no target sysroot, so build OpenSSL from source (openssl-src)

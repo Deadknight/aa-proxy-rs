@@ -225,6 +225,11 @@ pub struct DrmOutputProfile {
     pub touch_device: PathBuf,
     /// Clockwise rotation which turns the touchscreen coordinates into those of the video.
     pub touch_rotation: u16,
+    /// Optional Slint UI composited over this HDMI output, e.g. "vehicle_status"; empty = off.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ui_profile: String,
+    /// Render the Slint UI directly to this output without an Android Auto video channel.
+    pub ui_only: bool,
 }
 
 impl Default for DrmOutputProfile {
@@ -246,6 +251,8 @@ impl Default for DrmOutputProfile {
             touch_enabled: false,
             touch_device: PathBuf::new(),
             touch_rotation: 0,
+            ui_profile: String::new(),
+            ui_only: false,
         }
     }
 }
@@ -441,6 +448,20 @@ fn validate_output(output: &DrmOutputProfile) -> Result<()> {
     }
     if !matches!(output.crop_mode.as_str(), "percent" | "pixel") {
         return Err(anyhow!("crop_mode must be percent or pixel"));
+    }
+    let ui_profile =
+        crate::drm_output::UiProfile::parse(&output.ui_profile).map_err(|err| anyhow!(err))?;
+    if output.ui_only && !ui_profile.is_enabled() {
+        return Err(anyhow!("ui_only requires a ui_profile"));
+    }
+    if ui_profile.is_enabled()
+        && !output.connector.trim().is_empty()
+        && !crate::drm_output::connector_name_is_hdmi(&output.connector)
+    {
+        return Err(anyhow!(
+            "ui_profile requires an HDMI connector (got '{}')",
+            output.connector.trim()
+        ));
     }
     Ok(())
 }
@@ -781,6 +802,57 @@ mod tests {
 
         std::fs::write(&path, "[[outputs]]\n").unwrap();
         assert!(drm_outputs(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ui_profile_is_opt_in_and_requires_hdmi() {
+        use crate::drm_output::UiProfile;
+
+        let path = std::env::temp_dir().join(format!("aa-proxy-out-{}.toml", uuid::Uuid::new_v4()));
+        let default = DrmOutputProfile::default();
+        assert!(default.ui_profile.is_empty());
+        assert_eq!(UiProfile::parse(""), Ok(UiProfile::Off));
+        assert!(!toml_edit::ser::to_string_pretty(&default)
+            .unwrap()
+            .contains("ui_profile"));
+
+        std::fs::write(
+            &path,
+            "[[outputs]]\nid = \"hdmi-1\"\nenabled = true\nconnector = \"HDMI-A-1\"\n\
+             ui_profile = \"vehicle_status\"\n",
+        )
+        .unwrap();
+        let outputs = drm_outputs(&path).unwrap();
+        assert_eq!(outputs[0].ui_profile, "vehicle_status");
+        assert!(toml_edit::ser::to_string_pretty(&outputs[0])
+            .unwrap()
+            .contains("ui_profile = \"vehicle_status\""));
+
+        // Empty connector is resolved at runtime; validation allows it.
+        std::fs::write(
+            &path,
+            "[[outputs]]\nid = \"auto\"\nenabled = true\nui_profile = \"vehicle_status\"\n",
+        )
+        .unwrap();
+        assert!(drm_outputs(&path).is_ok());
+
+        std::fs::write(
+            &path,
+            "[[outputs]]\nid = \"dsi-1\"\nenabled = true\nconnector = \"DSI-1\"\n\
+             ui_profile = \"vehicle_status\"\n",
+        )
+        .unwrap();
+        assert!(drm_outputs(&path).is_err());
+
+        std::fs::write(
+            &path,
+            "[[outputs]]\nid = \"hdmi-1\"\nenabled = true\nconnector = \"HDMI-A-1\"\n\
+             ui_profile = \"unknown\"\n",
+        )
+        .unwrap();
+        assert!(drm_outputs(&path).is_err());
+
         std::fs::remove_file(&path).unwrap();
     }
 }

@@ -578,6 +578,15 @@
                   </label>
                 </div>
               </fieldset>
+              <fieldset class="di-insets"><legend>Slint UI overlay</legend>
+                <label>UI profile
+                  <select name="ui_profile"><option value="">Off</option><option value="vehicle_status">Vehicle status</option></select>
+                </label>
+                <label class="di-toggle-row">Standalone UI (no Android Auto video channel)
+                  <span class="di-switch"><input name="ui_only" type="checkbox" /><span aria-hidden="true"></span></span>
+                </label>
+                <small class="di-section-help">HDMI outputs only. Standalone mode renders the Slint UI without aux/cluster video. Requires a build with the slint-ui feature and applies after reconnect.</small>
+              </fieldset>
               <p class="di-editor-error" id="di-output-editor-error" role="alert" hidden></p>
               <div class="di-editor-footer">
                 <button type="button" class="secondary" id="di-output-editor-cancel">Cancel</button>

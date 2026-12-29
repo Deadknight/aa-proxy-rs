@@ -6,11 +6,15 @@
 
 use rusty_h264::YuvFrame;
 use simplelog::*;
+#[cfg(feature = "slint-ui")]
+use std::cell::RefCell;
+#[cfg(feature = "slint-ui")]
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 // module name for logging engine
@@ -196,6 +200,116 @@ impl CropMode {
     }
 }
 
+/// Optional Slint UI composited over an HDMI output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiProfile {
+    #[default]
+    Off,
+    VehicleStatus,
+}
+
+impl UiProfile {
+    /// Parses the `ui_profile` field of an output. Empty means off.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(Self::Off),
+            "vehicle_status" => Ok(Self::VehicleStatus),
+            other => Err(format!(
+                "unsupported ui_profile '{}': expected \"vehicle_status\" or empty",
+                other
+            )),
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::Off
+    }
+}
+
+/// Whether `name` is a kernel HDMI connector name (HDMI-A-1, HDMI-B-2, ...).
+pub fn connector_name_is_hdmi(name: &str) -> bool {
+    let name = name.trim().to_ascii_uppercase();
+    name.starts_with("HDMI-A-") || name.starts_with("HDMI-B-")
+}
+
+fn connector_type_is_hdmi(connector_type: u32) -> bool {
+    matches!(connector_type, 11 | 12)
+}
+
+/// Size of the Slint overlay buffer in pixels. It is placed in the top-left corner of the DRM
+/// output.
+pub const UI_OVERLAY_SIZE: (usize, usize) = (420, 132);
+
+/// Fits the UI overlay to the available DRM surface without changing its layout coordinates.
+pub fn overlay_size_for_output(output_width: usize, output_height: usize) -> (usize, usize) {
+    (
+        UI_OVERLAY_SIZE.0.min(output_width),
+        UI_OVERLAY_SIZE.1.min(output_height),
+    )
+}
+
+/// Returns true if a point in DRM screen coordinates is inside the overlay rectangle.
+pub fn overlay_contains(overlay_size: (usize, usize), x: f32, y: f32) -> bool {
+    x >= 0.0 && y >= 0.0 && x < overlay_size.0 as f32 && y < overlay_size.1 as f32
+}
+
+/// One premultiplied RGBA pixel read from a rendered overlay.
+#[cfg_attr(not(feature = "slint-ui"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PremultipliedRgba {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+    pub alpha: u8,
+}
+
+/// Alpha-composites a premultiplied RGBA source over an opaque XRGB8888 target (`[B, G, R, X]`).
+/// `source` returns the pixel at `(x, y)` of a `source_size` buffer placed at `origin` on the
+/// screen. Pixels outside the screen are clipped, fully transparent pixels are skipped.
+#[cfg_attr(not(feature = "slint-ui"), allow(dead_code))]
+pub fn composite_premultiplied_overlay(
+    dst: &mut [u8],
+    pitch: usize,
+    screen_size: (usize, usize),
+    origin: (usize, usize),
+    source_size: (usize, usize),
+    mut source: impl FnMut(usize, usize) -> PremultipliedRgba,
+) {
+    let (screen_w, screen_h) = screen_size;
+    let (origin_x, origin_y) = origin;
+    let (source_w, source_h) = source_size;
+    if source_w == 0 || source_h == 0 || origin_x >= screen_w || origin_y >= screen_h {
+        return;
+    }
+    let copy_w = source_w.min(screen_w - origin_x);
+    let copy_h = source_h.min(screen_h - origin_y);
+    for y in 0..copy_h {
+        let dst_row = (origin_y + y) * pitch + origin_x * 4;
+        for x in 0..copy_w {
+            let pixel = source(x, y);
+            if pixel.alpha == 0 {
+                continue;
+            }
+            let off = dst_row + x * 4;
+            let dst_pixel = &mut dst[off..off + 4];
+            if pixel.alpha == 255 {
+                dst_pixel[0] = pixel.blue;
+                dst_pixel[1] = pixel.green;
+                dst_pixel[2] = pixel.red;
+            } else {
+                let inverse = 255 - u16::from(pixel.alpha);
+                let blend = |src: u8, dst: u8| -> u8 {
+                    (u16::from(src) + (u16::from(dst) * inverse + 127) / 255).min(255) as u8
+                };
+                dst_pixel[0] = blend(pixel.blue, dst_pixel[0]);
+                dst_pixel[1] = blend(pixel.green, dst_pixel[1]);
+                dst_pixel[2] = blend(pixel.red, dst_pixel[2]);
+            }
+            dst_pixel[3] = 0xff;
+        }
+    }
+}
+
 /// A rectangle of the decoded frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -341,6 +455,10 @@ impl FlipErrors {
 struct DrmDevice {
     /// Shared by all outputs of a card: only one open file can be the DRM master.
     file: Arc<File>,
+    #[cfg_attr(not(feature = "slint-ui"), allow(dead_code))]
+    id: String,
+    ui_profile: UiProfile,
+    ui_only: bool,
     front: ScanoutBuffer,
     back: ScanoutBuffer,
     previous_crtc: SavedCrtc,
@@ -599,19 +717,45 @@ impl DrmDevice {
             let Some(crtc_id) = pick_crtc(&routes, &crtcs, used) else {
                 continue;
             };
-            selected = Some((connector_id, crtc_id, mode));
+            selected = Some((
+                connector_id,
+                crtc_id,
+                mode,
+                conn.connector_type,
+                drm_connector_name(conn.connector_type, conn.connector_type_id),
+            ));
             break;
         }
-        let (connector_id, crtc_id, mode) = selected.ok_or_else(|| {
-            let detail = match connector_name {
-                "" => String::new(),
-                name => format!(" named {name}"),
-            };
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("no connected DRM connector{detail} with a free CRTC"),
-            )
-        })?;
+        let (connector_id, crtc_id, mode, connector_type, resolved_connector) = selected
+            .ok_or_else(|| {
+                let detail = match connector_name {
+                    "" => String::new(),
+                    name => format!(" named {name}"),
+                };
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("no connected DRM connector{detail} with a free CRTC"),
+                )
+            })?;
+        let mut ui_profile = config.ui_profile;
+        if ui_profile.is_enabled() {
+            if !connector_type_is_hdmi(connector_type) {
+                warn!(
+                    "{} output {}: ui_profile requires an HDMI connector; {} is not HDMI, Slint UI disabled",
+                    NAME, config.id, resolved_connector
+                );
+                ui_profile = UiProfile::Off;
+            } else {
+                #[cfg(not(feature = "slint-ui"))]
+                {
+                    warn!(
+                        "{} output {}: ui_profile requested but this build has no slint-ui feature; Slint UI disabled",
+                        NAME, config.id
+                    );
+                    ui_profile = UiProfile::Off;
+                }
+            }
+        }
         let width = mode.hdisplay as usize;
         let height = mode.vdisplay as usize;
         let previous_crtc = read_current_crtc(fd, crtc_id, &connectors)?;
@@ -642,6 +786,9 @@ impl DrmDevice {
 
         Ok(Self {
             file,
+            id: config.id.clone(),
+            ui_profile,
+            ui_only: config.ui_only,
             front,
             back,
             previous_crtc,
@@ -718,6 +865,10 @@ impl DrmDevice {
         } else {
             self.last_unscaled_mismatch = None;
         }
+        #[cfg(feature = "slint-ui")]
+        let ui_id = self.id.clone();
+        #[cfg(feature = "slint-ui")]
+        let ui_enabled = self.ui_profile.is_enabled();
         let target_fb_id = {
             let target = if self.active_front {
                 &mut self.back
@@ -782,9 +933,17 @@ impl DrmDevice {
                     dst[off..off + 4].copy_from_slice(&pixel);
                 }
             }
+            #[cfg(feature = "slint-ui")]
+            if ui_enabled {
+                render_and_composite_ui(&ui_id, dst, width, height, pitch);
+            }
             target.fb_id
         };
 
+        self.flip_buffer(target_fb_id);
+    }
+
+    fn flip_buffer(&mut self, target_fb_id: u32) {
         let mut flip = PageFlip {
             crtc_id: self.crtc_id,
             fb_id: target_fb_id,
@@ -853,6 +1012,32 @@ impl DrmDevice {
             self.flip_failed("page flip event", err);
             break;
         }
+    }
+
+    #[cfg(feature = "slint-ui")]
+    fn render_ui_only_frame(&mut self) {
+        if !self.ui_only || !self.ui_profile.is_enabled() {
+            return;
+        }
+        let target_fb_id = {
+            let target = if self.active_front {
+                &mut self.back
+            } else {
+                &mut self.front
+            };
+            let dst = unsafe { std::slice::from_raw_parts_mut(target.map, target.map_len) };
+            for y in 0..self.height {
+                let row = y * self.pitch;
+                for x in 0..self.width {
+                    let off = row + x * 4;
+                    dst[off..off + 4].copy_from_slice(&[8, 12, 18, 0xff]);
+                }
+            }
+            let id = self.id.clone();
+            render_and_composite_ui(&id, dst, self.width, self.height, self.pitch);
+            target.fb_id
+        };
+        self.flip_buffer(target_fb_id);
     }
 
     fn flip_failed(&mut self, stage: &'static str, err: std::io::Error) {
@@ -937,7 +1122,7 @@ fn drm_connector_name(connector_type: u32, connector_type_id: u32) -> String {
 
 #[derive(Debug)]
 struct ConfiguredOutput {
-    channel: u8,
+    channel: Option<u8>,
     device: DrmDevice,
 }
 
@@ -979,6 +1164,164 @@ fn ioctl_fd<T>(fd: RawFd, request: libc::c_ulong, data: &mut T) -> std::io::Resu
 
 static DEVICES: LazyLock<Mutex<Vec<ConfiguredOutput>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
+#[cfg(feature = "slint-ui")]
+static UI_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "slint-ui")]
+static UI_ONLY_RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "slint-ui")]
+static UI_OUTPUTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+#[cfg(feature = "slint-ui")]
+static UI_INPUT: LazyLock<Mutex<HashMap<String, VecDeque<QueuedUiPointer>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(feature = "slint-ui")]
+#[derive(Clone, Copy, Debug)]
+struct QueuedUiPointer {
+    generation: u64,
+    event: crate::ui_engine::UiPointerEvent,
+}
+
+#[cfg(feature = "slint-ui")]
+struct UiOverlayState {
+    generation: u64,
+    engine: Result<crate::ui_engine::UiEngine, crate::ui_engine::UiError>,
+}
+
+#[cfg(feature = "slint-ui")]
+thread_local! {
+    static UI_OVERLAYS: RefCell<HashMap<String, UiOverlayState>> =
+        RefCell::new(HashMap::new());
+}
+
+#[cfg(feature = "slint-ui")]
+fn clear_ui_state() {
+    UI_ONLY_RUNNING.store(false, Ordering::Release);
+    UI_GENERATION.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut outputs) = UI_OUTPUTS.lock() {
+        outputs.clear();
+    }
+    if let Ok(mut input) = UI_INPUT.lock() {
+        input.clear();
+    }
+}
+
+#[cfg(feature = "slint-ui")]
+fn start_ui_only_renderer() {
+    if UI_ONLY_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(err) = std::thread::Builder::new()
+        .name("slint-ui".to_string())
+        .spawn(|| {
+            while UI_ONLY_RUNNING.load(Ordering::Acquire) {
+                if let Ok(mut devices) = DEVICES.lock() {
+                    for output in &mut *devices {
+                        output.device.render_ui_only_frame();
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(33));
+            }
+        })
+    {
+        UI_ONLY_RUNNING.store(false, Ordering::Release);
+        warn!("{} failed to start standalone Slint renderer: {}", NAME, err);
+    }
+}
+
+/// Returns whether the Slint UI is active on the output with this id.
+#[cfg(feature = "slint-ui")]
+pub fn ui_enabled_for(id: &str) -> bool {
+    UI_OUTPUTS
+        .lock()
+        .map(|outputs| outputs.contains(id))
+        .unwrap_or(false)
+}
+
+/// Queues a pointer event for the Slint UI of an output. It is dispatched on the video worker
+/// thread that renders the UI.
+#[cfg(feature = "slint-ui")]
+pub fn queue_ui_pointer(id: &str, event: crate::ui_engine::UiPointerEvent) {
+    let generation = UI_GENERATION.load(Ordering::Acquire);
+    if let Ok(mut input) = UI_INPUT.lock() {
+        input
+            .entry(id.to_string())
+            .or_default()
+            .push_back(QueuedUiPointer { generation, event });
+    }
+}
+
+#[cfg(feature = "slint-ui")]
+fn render_and_composite_ui(id: &str, dst: &mut [u8], width: usize, height: usize, pitch: usize) {
+    let generation = UI_GENERATION.load(Ordering::Acquire);
+    let events: Vec<crate::ui_engine::UiPointerEvent> = UI_INPUT
+        .lock()
+        .ok()
+        .and_then(|mut input| input.remove(id))
+        .map(|queued| {
+            queued
+                .into_iter()
+                .filter(|queued| queued.generation == generation)
+                .map(|queued| queued.event)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    UI_OVERLAYS.with(|overlays| {
+        let mut overlays = overlays.borrow_mut();
+        if overlays
+            .values()
+            .any(|state| state.generation != generation)
+        {
+            overlays.retain(|_, state| state.generation == generation);
+        }
+        let state = overlays.entry(id.to_string()).or_insert_with(|| {
+            let (overlay_width, overlay_height) = overlay_size_for_output(width, height);
+            let engine =
+                crate::ui_engine::UiEngine::new(overlay_width as u32, overlay_height as u32);
+            if let Err(err) = &engine {
+                warn!(
+                    "{} output {}: failed to create the Slint UI: {}",
+                    NAME, id, err
+                );
+            }
+            UiOverlayState { generation, engine }
+        });
+        let Ok(engine) = &mut state.engine else {
+            return;
+        };
+        for event in events {
+            if let Err(err) = engine
+                .overlay()
+                .dispatch_pointer(event.x, event.y, event.action)
+            {
+                debug!(
+                    "{} output {}: Slint UI ignored a pointer event: {}",
+                    NAME, id, err
+                );
+            }
+        }
+        let frame = engine.render();
+        let source_size = (frame.width as usize, frame.height as usize);
+        let pixels = &frame.pixels;
+        composite_premultiplied_overlay(
+            dst,
+            pitch,
+            (width, height),
+            (0, 0),
+            source_size,
+            |x, y| {
+                let pixel = pixels[y * source_size.0 + x];
+                PremultipliedRgba {
+                    red: pixel.red,
+                    green: pixel.green,
+                    blue: pixel.blue,
+                    alpha: pixel.alpha,
+                }
+            },
+        );
+    });
+}
+
 #[derive(Debug, Clone)]
 pub struct OutputConfig {
     /// Name used in the logs.
@@ -987,12 +1330,16 @@ pub struct OutputConfig {
     pub path: PathBuf,
     /// Connector name, e.g. `HDMI-A-1`; the first connected one if empty.
     pub connector: String,
-    /// Video channel to show.
-    pub channel: u8,
+    /// Video channel to show. `None` renders a standalone local UI.
+    pub channel: Option<u8>,
     /// Clockwise, in degrees.
     pub rotation: u16,
     pub scaling: bool,
     pub crop: Option<Crop>,
+    /// Optional Slint UI composited over the video (HDMI outputs only).
+    pub ui_profile: UiProfile,
+    /// Render the UI without requiring a video channel.
+    pub ui_only: bool,
 }
 
 /// Replaces the active outputs. Returns the screen size of each one, `None` if it does not work.
@@ -1001,8 +1348,12 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
         return vec![None; configs.len()];
     };
     devices.clear();
+    #[cfg(feature = "slint-ui")]
+    clear_ui_state();
     let mut sizes = Vec::with_capacity(configs.len());
     let mut cards: Vec<(PathBuf, Arc<File>)> = Vec::new();
+    #[cfg(feature = "slint-ui")]
+    let mut standalone_ui = false;
     for config in configs {
         let rotation = match config.rotation {
             0 | 90 | 180 | 270 => config.rotation,
@@ -1046,6 +1397,17 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
                     config.path.display()
                 );
                 sizes.push(Some((device.width, device.height)));
+                #[cfg(feature = "slint-ui")]
+                if device.ui_profile.is_enabled() {
+                    if let Ok(mut outputs) = UI_OUTPUTS.lock() {
+                        outputs.insert(config.id.clone());
+                    }
+                    info!(
+                        "{} output {}: Slint UI {:?} composited on {}",
+                        NAME, config.id, device.ui_profile, device.id
+                    );
+                    standalone_ui |= device.ui_only;
+                }
                 devices.push(ConfiguredOutput {
                     channel: config.channel,
                     device,
@@ -1063,6 +1425,10 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
             }
         }
     }
+    #[cfg(feature = "slint-ui")]
+    if standalone_ui {
+        start_ui_only_renderer();
+    }
     sizes
 }
 
@@ -1070,6 +1436,8 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
 pub fn disable() {
     if let Ok(mut devices) = DEVICES.lock() {
         devices.clear();
+        #[cfg(feature = "slint-ui")]
+        clear_ui_state();
     }
 }
 
@@ -1077,7 +1445,7 @@ pub fn disable() {
 pub fn submit_frame(channel: u8, frame: &YuvFrame) {
     if let Ok(mut devices) = DEVICES.lock() {
         for output in devices.iter_mut() {
-            if output.channel == channel {
+            if output.channel == Some(channel) {
                 output.device.write_frame(frame);
             }
         }
@@ -1254,5 +1622,100 @@ mod tests {
             unscaled_copy_window(420, 1300, 400, 1280),
             (10, 0, 400, 10, 0, 1280)
         );
+    }
+
+    #[test]
+    fn ui_profile_helpers() {
+        assert_eq!(UiProfile::parse(""), Ok(UiProfile::Off));
+        assert_eq!(
+            UiProfile::parse(" vehicle_status "),
+            Ok(UiProfile::VehicleStatus)
+        );
+        assert!(!UiProfile::Off.is_enabled());
+        assert!(UiProfile::VehicleStatus.is_enabled());
+        assert!(UiProfile::parse("unknown").is_err());
+        assert!(connector_name_is_hdmi("HDMI-A-1"));
+        assert!(connector_name_is_hdmi("hdmi-b-2"));
+        assert!(!connector_name_is_hdmi("DSI-1"));
+        assert!(!connector_name_is_hdmi("HDMI-A"));
+        assert!(connector_type_is_hdmi(11));
+        assert!(connector_type_is_hdmi(12));
+        assert!(!connector_type_is_hdmi(16));
+    }
+
+    #[test]
+    fn overlay_rectangle_is_at_the_top_left() {
+        let size = UI_OVERLAY_SIZE;
+        assert!(overlay_contains(size, 0.0, 0.0));
+        assert!(overlay_contains(size, 419.9, 131.9));
+        assert!(!overlay_contains(size, 420.0, 0.0));
+        assert!(!overlay_contains(size, 0.0, 132.0));
+        assert!(!overlay_contains(size, -1.0, 0.0));
+    }
+
+    #[test]
+    fn premultiplied_overlay_blends_over_opaque_xrgb() {
+        let src = [
+            PremultipliedRgba {
+                red: 10,
+                green: 20,
+                blue: 30,
+                alpha: 0,
+            },
+            PremultipliedRgba {
+                red: 100,
+                green: 50,
+                blue: 25,
+                alpha: 128,
+            },
+            PremultipliedRgba {
+                red: 200,
+                green: 100,
+                blue: 50,
+                alpha: 255,
+            },
+            PremultipliedRgba {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: 0,
+            },
+        ];
+        let mut dst = vec![10, 20, 30, 0xff].repeat(4);
+        composite_premultiplied_overlay(&mut dst, 8, (2, 2), (0, 0), (2, 2), |x, y| src[y * 2 + x]);
+        // transparent pixel is untouched
+        assert_eq!(&dst[0..4], &[10, 20, 30, 0xff]);
+        // source-over with premultiplied source over opaque destination
+        assert_eq!(&dst[4..8], &[40, 60, 105, 0xff]);
+        assert_eq!(&dst[8..12], &[50, 100, 200, 0xff]);
+        assert_eq!(&dst[12..16], &[10, 20, 30, 0xff]);
+    }
+
+    #[test]
+    fn overlay_compositing_clips_to_the_screen_and_honors_pitch() {
+        let mut dst = vec![0u8; 3 * 16]; // 3x2 pixels, pitch 16 (4 bytes padding)
+        composite_premultiplied_overlay(&mut dst, 16, (3, 2), (2, 1), (4, 4), |_, _| {
+            PremultipliedRgba {
+                red: 255,
+                green: 128,
+                blue: 64,
+                alpha: 255,
+            }
+        });
+        // only the bottom-right screen pixel (2, 1) is inside both screen and overlay
+        assert_eq!(&dst[16 + 8..16 + 12], &[64, 128, 255, 0xff]);
+        assert!(dst[0..16].iter().all(|&b| b == 0));
+        assert_eq!(&dst[16 + 12..16 + 16], &[0, 0, 0, 0]);
+        // an overlay completely off-screen changes nothing
+        let mut untouched = vec![1u8; 16];
+        composite_premultiplied_overlay(&mut untouched, 8, (2, 2), (2, 0), (2, 2), |_, _| {
+            PremultipliedRgba {
+                red: 255,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            }
+        });
+        assert!(untouched.iter().all(|&b| b == 1));
     }
 }

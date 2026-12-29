@@ -1656,8 +1656,8 @@ pub fn register_video_channels_from_sdr(
 #[derive(Debug, Clone)]
 pub struct ActiveOutput {
     pub profile: crate::inject_displays::DrmOutputProfile,
-    /// Video channel of the display it shows.
-    pub channel: u8,
+    /// Video channel of the display it shows. `None` is a standalone local UI output.
+    pub channel: Option<u8>,
     pub video_size: (usize, usize),
     /// Width and height margins of the display.
     pub margins: (usize, usize),
@@ -1718,13 +1718,19 @@ pub fn register_drm_outputs_from_sdr(
             Vec::new()
         });
     for profile in profiles {
-        let Some((channel, video)) = output_channel(sdr, &profile.display, injected_display_ids)
-        else {
-            warn!(
-                "overlay: DRM/KMS output {} has no video channel for display {:?}",
-                profile.id, profile.display
-            );
-            continue;
+        let (channel, video) = if profile.ui_only {
+            (None, None)
+        } else {
+            let Some((channel, video)) =
+                output_channel(sdr, &profile.display, injected_display_ids)
+            else {
+                warn!(
+                    "overlay: DRM/KMS output {} has no video channel for display {:?}",
+                    profile.id, profile.display
+                );
+                continue;
+            };
+            (Some(channel), video)
         };
         let margins = video.map_or((0, 0), |video| {
             (
@@ -1745,6 +1751,9 @@ pub fn register_drm_outputs_from_sdr(
             rotation: profile.rotation,
             scaling: profile.scaling,
             crop: profile.crop(margins),
+            ui_profile: crate::drm_output::UiProfile::parse(&profile.ui_profile)
+                .unwrap_or(crate::drm_output::UiProfile::Off),
+            ui_only: profile.ui_only,
         });
         outputs.push(ActiveOutput {
             profile,
@@ -1759,8 +1768,10 @@ pub fn register_drm_outputs_from_sdr(
         .into_iter()
         .zip(screen_sizes)
         .filter_map(|(output, screen_size)| {
+            let screen_size = screen_size?;
             Some(ActiveOutput {
-                screen_size: screen_size?,
+                video_size: output.profile.ui_only.then_some(screen_size).unwrap_or(output.video_size),
+                screen_size,
                 ..output
             })
         })
@@ -1786,10 +1797,14 @@ pub fn register_drm_outputs_from_sdr(
                 .flatten();
         }
     }
+    let video_channels: Vec<u8> = outputs.iter().filter_map(|output| output.channel).collect();
+    if video_channels.is_empty() {
+        return outputs;
+    }
     let (Ok(mut gates), Ok(mut decoders)) = (CHANNEL_GATES.lock(), VIDEO_DECODERS.lock()) else {
         return Vec::new();
     };
-    for channel in outputs.iter().map(|output| output.channel) {
+    for channel in video_channels {
         // Already decoded for the overlay or another output?
         if decoders.contains_key(&channel) {
             continue;

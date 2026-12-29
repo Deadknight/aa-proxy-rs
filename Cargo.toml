@@ -26,6 +26,9 @@ io-uring = ["dep:tokio-uring"]
 # through the vendor cvi_mpi libraries. Needs, at build time, CVI_MPI_INC (cvi_mpi headers)
 # and CVI_MPI_LIB (libsys/libvenc/libvdec/libatomic for the target), see build.rs.
 cvi = ["dep:cc"]
+# Optional Slint UI spike: compiles ui/vehicle_status.slint and renders it offscreen with
+# Slint's software renderer. Off by default; not wired into DRM output or touch yet.
+slint-ui = ["dep:slint", "dep:slint-build"]
 wasm-scripting = ["wasmtime", "wasmtime/component-model", "wasmtime-wasi", "notify"]
 
 [dependencies]
@@ -96,6 +99,9 @@ rusty_h264 = { version = "0.16", default-features = false, features = ["std", "a
 png = "0.17"
 wpactrl = "0.5.1"
 fontdue = "0.9.4"
+# Optional Slint UI spike, see the `slint-ui` feature. Pinned to 1.13 for Rust 1.85
+# compatibility with the existing Docker/Buildroot toolchains.
+slint = { version = "=1.13.0", default-features = false, features = ["std", "renderer-software", "compat-1-2", "software-renderer-systemfonts"], optional = true }
 
 [patch.crates-io]
 tokio-uring = { git = "https://github.com/manio/tokio-uring", branch = "musl-riscv" }
@@ -104,6 +110,7 @@ tokio-uring = { git = "https://github.com/manio/tokio-uring", branch = "musl-ris
 cc = { version = "1", optional = true }
 protoc-bin-vendored = "3.1.0"
 protobuf-codegen = "3.7.1"
+slint-build = { version = "=1.13.0", optional = true }
 
 [[bin]]
 name = "generate_config"

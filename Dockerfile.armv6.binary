@@ -16,8 +16,11 @@ ARG VENDORED_OPENSSL=true
 # wasm-scripting is not built on armv6 (wasmtime does not support it).
 # Override with e.g. --build-arg CARGO_FEATURE_FLAGS="" to build the Cargo.toml defaults.
 ARG CARGO_FEATURE_FLAGS="--no-default-features --features openssl-backend"
+# Optional Slint UI (feature slint-ui) build example:
+#   --build-arg CARGO_FEATURE_FLAGS="--no-default-features --features openssl-backend,slint-ui"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    fonts-dejavu-core \
     gcc-arm-linux-gnueabihf \
     g++-arm-linux-gnueabihf \
     libc6-dev-armhf-cross \
@@ -28,6 +31,7 @@ RUN rustup target add arm-unknown-linux-gnueabihf
 WORKDIR /usr/src/app
 
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY ui ./ui
 
 # The default Cargo.toml links the OpenSSL from the target sysroot (what Buildroot wants).
 # These containers have no target sysroot, so build OpenSSL from source (openssl-src)

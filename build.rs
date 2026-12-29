@@ -64,6 +64,21 @@ fn main() {
 
     #[cfg(feature = "cvi")]
     build_cvi();
+
+    #[cfg(feature = "slint-ui")]
+    build_slint_ui();
+}
+
+/// Compiles the optional Slint UI spike (`ui/vehicle_status.slint`) for the software renderer.
+/// Only built when the `slint-ui` feature is enabled, so the default build does not need
+/// `slint-build` or any Slint dependencies.
+#[cfg(feature = "slint-ui")]
+fn build_slint_ui() {
+    println!("cargo:rerun-if-changed=ui/vehicle_status.slint");
+    let config = slint_build::CompilerConfiguration::new()
+        .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer);
+    slint_build::compile_with_config("ui/vehicle_status.slint", config)
+        .expect("failed to compile ui/vehicle_status.slint");
 }
 
 /// Builds the C layer for the Sophgo SG2000/SG2002 hardware codec (`cvi` feature) and links the

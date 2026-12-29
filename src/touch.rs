@@ -67,6 +67,9 @@ impl Axis {
 struct TouchTransform {
     /// Clockwise, in degrees.
     rotation: u16,
+    /// Clockwise rotation of the output, which turns the video orientation into screen orientation.
+    output_rotation: u16,
+    screen_size: (usize, usize),
     x: Axis,
     y: Axis,
 }
@@ -81,6 +84,10 @@ impl TouchTransform {
             profile.rotation,
         );
         let rotation = match profile.touch_rotation {
+            rotation @ (90 | 180 | 270) => rotation,
+            _ => 0,
+        };
+        let output_rotation = match profile.rotation {
             rotation @ (90 | 180 | 270) => rotation,
             _ => 0,
         };
@@ -107,6 +114,8 @@ impl TouchTransform {
         };
         Self {
             rotation,
+            output_rotation,
+            screen_size: output.screen_size,
             x: axis(
                 shown.left,
                 shown.width,
@@ -139,6 +148,61 @@ impl TouchTransform {
             _ => (x, y),
         };
         (self.x.map(x), self.y.map(y))
+    }
+
+    /// Maps a touchscreen position from 0 to 1 to the DRM output pixel in screen orientation
+    /// (origin top-left), i.e. the space in which the Slint overlay is composited.
+    fn map_to_screen(&self, x: f32, y: f32) -> (f32, f32) {
+        let (video_x, video_y) = match self.rotation {
+            90 => (1.0 - y, x),
+            180 => (1.0 - x, 1.0 - y),
+            270 => (y, 1.0 - x),
+            _ => (x, y),
+        };
+        let (screen_x, screen_y) = match self.output_rotation {
+            90 => (1.0 - video_y, video_x),
+            180 => (1.0 - video_x, 1.0 - video_y),
+            270 => (video_y, 1.0 - video_x),
+            _ => (video_x, video_y),
+        };
+        let (width, height) = self.screen_size;
+        let x = screen_x.clamp(0.0, 1.0) * width.saturating_sub(1) as f32;
+        let y = screen_y.clamp(0.0, 1.0) * height.saturating_sub(1) as f32;
+        (x, y)
+    }
+}
+
+/// Where a touch gesture is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TouchTarget {
+    #[default]
+    Phone,
+    Overlay,
+}
+
+/// Routes a whole touch gesture (down to up) either to the local Slint UI or to the phone. The
+/// decision is made on the press so that dragging off the overlay does not leak the gesture to
+/// Android Auto.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TouchRouting {
+    active: Option<TouchTarget>,
+}
+
+impl TouchRouting {
+    fn route(&mut self, action: PointerAction, in_overlay: bool) -> TouchTarget {
+        match action {
+            PointerAction::ACTION_DOWN => {
+                let target = if in_overlay {
+                    TouchTarget::Overlay
+                } else {
+                    TouchTarget::Phone
+                };
+                self.active = Some(target);
+                target
+            }
+            PointerAction::ACTION_UP => self.active.take().unwrap_or(TouchTarget::Phone),
+            _ => self.active.unwrap_or(TouchTarget::Phone),
+        }
     }
 }
 
@@ -288,13 +352,20 @@ pub(crate) fn spawn_for_session(
         if !profile.touch_enabled || profile.touch_device.as_os_str().is_empty() {
             continue;
         }
-        let Some(channel) = input_channels.get(&output.channel).copied() else {
+        let channel = output
+            .channel
+            .and_then(|video_channel| input_channels.get(&video_channel).copied());
+        #[cfg(feature = "slint-ui")]
+        let local_ui = crate::drm_output::ui_enabled_for(&profile.id);
+        #[cfg(not(feature = "slint-ui"))]
+        let local_ui = false;
+        if channel.is_none() && !local_ui {
             warn!(
                 "{} output {}: display {:?} is not an injected one with an input source",
                 NAME, profile.id, profile.display
             );
             continue;
-        };
+        }
         let device = match Device::open(&profile.touch_device) {
             Ok(device) => device,
             Err(err) => {
@@ -308,22 +379,41 @@ pub(crate) fn spawn_for_session(
                 continue;
             }
         };
-        info!(
-            "{} output {}: sending the touches of {} ({}) to channel <b>{:#04x}</>",
-            NAME,
-            profile.id,
-            profile.touch_device.display(),
-            device.name().unwrap_or("unknown"),
-            channel
-        );
+        match (channel, local_ui) {
+            (Some(channel), true) => info!(
+                "{} output {}: sending the touches of {} ({}) to channel <b>{:#04x}</> and the local Slint UI",
+                NAME,
+                profile.id,
+                profile.touch_device.display(),
+                device.name().unwrap_or("unknown"),
+                channel
+            ),
+            (Some(channel), false) => info!(
+                "{} output {}: sending the touches of {} ({}) to channel <b>{:#04x}</>",
+                NAME,
+                profile.id,
+                profile.touch_device.display(),
+                device.name().unwrap_or("unknown"),
+                channel
+            ),
+            (None, true) => info!(
+                "{} output {}: sending the touches of {} ({}) to the local Slint UI only",
+                NAME,
+                profile.id,
+                profile.touch_device.display(),
+                device.name().unwrap_or("unknown"),
+            ),
+            (None, false) => unreachable!(),
+        }
         let id = profile.id.clone();
         let transform = TouchTransform::new(output);
         let tx = tx.clone();
         let clock = clock.clone();
-        let reader = move || match run_device(&device, channel, transform, &tx, &clock) {
-            Ok(()) => debug!("{} output {}: reader stopped", NAME, id),
-            Err(err) => warn!("{} output {}: reader stopped: {}", NAME, id, err),
-        };
+        let reader =
+            move || match run_device(&device, channel, &id, transform, &tx, &clock, local_ui) {
+                Ok(()) => debug!("{} output {}: reader stopped", NAME, id),
+                Err(err) => warn!("{} output {}: reader stopped: {}", NAME, id, err),
+            };
         // A thread of its own: a blocking task would delay the shutdown of the runtime.
         if let Err(err) = std::thread::Builder::new()
             .name("touch".to_string())
@@ -339,14 +429,17 @@ pub(crate) fn spawn_for_session(
 
 fn run_device(
     device: &Device,
-    channel: u8,
+    channel: Option<u8>,
+    #[allow(unused_variables)] output_id: &str,
     transform: TouchTransform,
     tx: &Sender<Packet>,
     clock: &TouchClock,
+    local_ui: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let range_x = axis_range(device, ABS_MT_POSITION_X, ABS_X)?;
     let range_y = axis_range(device, ABS_MT_POSITION_Y, ABS_Y)?;
     let mut state = TouchState::default();
+    let mut routing = TouchRouting::default();
     while !tx.is_closed() {
         let Some((event_type, code, value)) = read_event(device.as_raw_fd())? else {
             continue;
@@ -354,11 +447,48 @@ fn run_device(
         let Some(sample) = state.handle_event(event_type, code, value) else {
             continue;
         };
-        let position = transform.map(normalize(sample.x, range_x), normalize(sample.y, range_y));
+        let normalized_x = normalize(sample.x, range_x);
+        let normalized_y = normalize(sample.y, range_y);
+        let position = transform.map(normalized_x, normalized_y);
+        let ui_position = local_ui.then(|| transform.map_to_screen(normalized_x, normalized_y));
+        let send_to_ui = match ui_position {
+            Some((x, y)) => {
+                routing.route(
+                    sample.action,
+                    crate::drm_output::overlay_contains(
+                        crate::drm_output::overlay_size_for_output(
+                            transform.screen_size.0,
+                            transform.screen_size.1,
+                        ),
+                        x,
+                        y,
+                    ),
+                ) == TouchTarget::Overlay
+            }
+            None => false,
+        };
         debug!(
-            "{} channel {:#04x}: {:?} raw=({}, {}) display={:?}",
-            NAME, channel, sample.action, sample.x, sample.y, position
+            "{} output {}: {:?} raw=({}, {}) display={:?} ui={:?}",
+            NAME, output_id, sample.action, sample.x, sample.y, position, ui_position
         );
+        if send_to_ui {
+            #[cfg(feature = "slint-ui")]
+            if let Some((x, y)) = ui_position {
+                let action = match sample.action {
+                    PointerAction::ACTION_DOWN => crate::ui_engine::UiPointerAction::Down,
+                    PointerAction::ACTION_MOVED => crate::ui_engine::UiPointerAction::Move,
+                    _ => crate::ui_engine::UiPointerAction::Up,
+                };
+                crate::drm_output::queue_ui_pointer(
+                    output_id,
+                    crate::ui_engine::UiPointerEvent { x, y, action },
+                );
+            }
+            continue;
+        }
+        let Some(channel) = channel else {
+            continue;
+        };
         let pkt = build_touch_packet(channel, position, sample.action, clock.now())?;
         if tx.blocking_send(pkt).is_err() {
             break;
@@ -448,7 +578,7 @@ mod tests {
     fn output(profile: DrmOutputProfile, screen_size: (usize, usize)) -> ActiveOutput {
         ActiveOutput {
             profile,
-            channel: 1,
+            channel: Some(1),
             video_size: (1920, 1080),
             margins: (0, 0),
             screen_size,
@@ -541,6 +671,106 @@ mod tests {
         output.screen_size = (1000, 1720);
         let transform = TouchTransform::new(&output);
         assert_eq!(transform.map(0.0, 1.0), (100, 40));
+    }
+
+    #[test]
+    fn screen_mapping_follows_the_output_rotation() {
+        let screen_size = (1280, 800);
+        for rotation in [0, 90, 180, 270] {
+            let profile = DrmOutputProfile {
+                rotation,
+                touch_rotation: (360 - rotation) % 360,
+                ..DrmOutputProfile::default()
+            };
+            let transform = TouchTransform::new(&output(profile, screen_size));
+            for (x, y) in [(0.0, 0.0), (0.25, 0.75), (1.0, 1.0)] {
+                let (screen_x, screen_y) = transform.map_to_screen(x, y);
+                assert!(
+                    (screen_x - x * 1279.0).abs() < 0.01 && (screen_y - y * 799.0).abs() < 0.01,
+                    "rotation {rotation}: ({x}, {y}) mapped to ({screen_x}, {screen_y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crop_and_scaling_do_not_move_the_overlay_on_screen() {
+        let profile = DrmOutputProfile {
+            rotation: 270,
+            touch_rotation: 90,
+            scaling: false,
+            crop_enabled: true,
+            crop_mode: "pixel".to_string(),
+            crop_x: 330,
+            crop_y: 350,
+            crop_w: 1260,
+            crop_h: 380,
+            ..DrmOutputProfile::default()
+        };
+        let transform = TouchTransform::new(&output(profile, (400, 1280)));
+        let (x, y) = transform.map_to_screen(0.0, 0.0);
+        assert!((x - 0.0).abs() < 0.01 && (y - 0.0).abs() < 0.01);
+        let (x, y) = transform.map_to_screen(1.0, 0.0);
+        assert!((x - 399.0).abs() < 0.01 && (y - 0.0).abs() < 0.01);
+        let (x, y) = transform.map_to_screen(0.0, 1.0);
+        assert!((x - 0.0).abs() < 0.01 && (y - 1279.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn local_ui_mapping_matches_rendered_screen_for_rotated_output() {
+        let profile = DrmOutputProfile {
+            rotation: 270,
+            touch_rotation: 90,
+            ..DrmOutputProfile::default()
+        };
+        let transform = TouchTransform::new(&output(profile, (400, 1280)));
+
+        let top_left = transform.map_to_screen(0.0, 0.0);
+        assert!((top_left.0 - 0.0).abs() < 0.01 && (top_left.1 - 0.0).abs() < 0.01);
+        let bottom_right = transform.map_to_screen(1.0, 1.0);
+        assert!((bottom_right.0 - 399.0).abs() < 0.01 && (bottom_right.1 - 1279.0).abs() < 0.01);
+
+        let card_point = transform.map_to_screen(0.1, 0.05);
+        assert!(crate::drm_output::overlay_contains(
+            crate::drm_output::UI_OVERLAY_SIZE,
+            card_point.0,
+            card_point.1
+        ));
+    }
+
+    #[test]
+    fn starts_on_screen_coordinates_hit_the_overlay_region() {
+        let profile = DrmOutputProfile::default();
+        let transform = TouchTransform::new(&output(profile, (1280, 720)));
+        let inside = transform.map_to_screen(0.1, 0.05);
+        assert!(crate::drm_output::overlay_contains(
+            crate::drm_output::UI_OVERLAY_SIZE,
+            inside.0,
+            inside.1
+        ));
+        let outside = transform.map_to_screen(0.5, 0.5);
+        assert!(!crate::drm_output::overlay_contains(
+            crate::drm_output::UI_OVERLAY_SIZE,
+            outside.0,
+            outside.1
+        ));
+    }
+
+    #[test]
+    fn overlay_gestures_are_consumed_locally() {
+        let mut routing = TouchRouting::default();
+        // press inside the overlay: moves and release stay local
+        assert_eq!(routing.route(DOWN, true), TouchTarget::Overlay);
+        assert_eq!(routing.route(MOVED, false), TouchTarget::Overlay);
+        assert_eq!(routing.route(UP, false), TouchTarget::Overlay);
+        // press outside: moves and release stay with the phone, even over the overlay
+        assert_eq!(routing.route(DOWN, false), TouchTarget::Phone);
+        assert_eq!(routing.route(MOVED, true), TouchTarget::Phone);
+        assert_eq!(routing.route(UP, true), TouchTarget::Phone);
+        // a new gesture starts fresh
+        assert_eq!(routing.route(DOWN, true), TouchTarget::Overlay);
+        assert_eq!(routing.route(UP, true), TouchTarget::Overlay);
+        assert_eq!(routing.route(MOVED, true), TouchTarget::Phone);
     }
 
     const DOWN: PointerAction = PointerAction::ACTION_DOWN;

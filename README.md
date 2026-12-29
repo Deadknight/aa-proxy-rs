@@ -314,6 +314,9 @@ crop_x = 0
 crop_y = 0
 crop_w = 0               # 0 = up to the edge of the frame
 crop_h = 0
+ui_profile = ""          # optional Slint UI overlay, "vehicle_status" (HDMI outputs only)
+ui_only = false          # render the UI without requiring an Android Auto video channel
+                         # requires a binary built with the slint-ui feature (see below)
 
 [[outputs]]
 id = "dsi-1"
@@ -341,11 +344,20 @@ Without scaling the image is centered on the screen: a smaller one is surrounded
 one is clipped on the edges, and a warning is logged when the sizes differ.
 
 With `touch_enabled` the touches of the given evdev touchscreen are sent to the display shown on that
-output. It has to be an injected display with both `input_source` and `input_touchscreen` enabled.
-`touch_rotation` turns the coordinates of the touchscreen into the orientation of the video. It does
-not follow `rotation`, because some touchscreens rotate their coordinates themselves. The crop and
-scaling of the output are taken into account. Only one finger is supported. Android Auto decides what
-a touch does: Google Maps on an auxiliary display, for example, ignores map gestures.
+output. It has to be an injected display with both `input_source` and `input_touchscreen` enabled,
+unless the output only uses the touchscreen for a local Slint UI (see below). `touch_rotation` turns
+the coordinates of the touchscreen into the orientation of the video. It does not follow `rotation`,
+because some touchscreens rotate their coordinates themselves. The crop and scaling of the output are
+taken into account. Only one finger is supported. Android Auto decides what a touch does: Google Maps
+on an auxiliary display, for example, ignores map gestures.
+
+On an HDMI output with `ui_profile = "vehicle_status"` and a binary built with the `slint-ui` feature,
+the Slint vehicle status UI is alpha-composited over the video in the top-left 420×132 pixels after
+crop, rotation and scaling. Touches on that rectangle are routed to the Slint UI locally and are not
+sent to Android Auto; touches outside it (and all touches on outputs without a UI profile) work as
+before. `touch_enabled` and `touch_device` are needed for local touch. Changing the UI profile applies
+after the next Android Auto reconnect; other outputs, the head unit video and the H.264 text overlay
+are not changed.
 
 #### Tuning the V4L2 hardware encoder
 The defaults are the safest choice for car head units. If the picture gets blurry in motion (e.g. a scrolling map), you can experiment with these keys:
@@ -677,6 +689,72 @@ If you'd like to build the SD card images yourself, head over to our Buildroot r
 There you’ll find all the necessary tools and instructions to generate custom images tailored to your hardware or specific needs.
 
 aa-proxy-rs has two TLS backends for MITM mode. rustls is always built. OpenSSL comes with the `openssl-backend` cargo feature, which is on by default and is only used with `tls_backend = "openssl"` (legacy head units). To build without OpenSSL, leave that feature out, e.g. `cargo build --release --no-default-features --features wasm-scripting`. Such a binary needs no OpenSSL libraries or development files, and `tls_backend = "openssl"` falls back to rustls with a warning in the log. On a static build with vendored OpenSSL this makes the binary about 3 MB smaller.
+
+### Optional Slint UI overlay (`slint-ui`, off by default)
+
+The `slint-ui` cargo feature is an opt-in Slint-based UI for the direct HDMI outputs. It compiles
+`ui/vehicle_status.slint` and renders it offscreen with Slint's software renderer into a transparent,
+premultiplied RGBA buffer; `crate::drm_output` alpha-composites that buffer over the HDMI output
+video after crop/rotation/scaling and before scanout. Android Auto video, the H.264 text overlay,
+other outputs and the default build are unchanged unless the feature is enabled **and** an output
+selects a profile.
+
+Enable it per output in `inject-displays.toml` (or on the Display Injection page):
+
+```toml
+[[outputs]]
+id = "hdmi-1"
+enabled = true
+connector = "HDMI-A-1"
+display = "main"
+ui_profile = "vehicle_status"   # empty/omitted = off; HDMI outputs only
+touch_enabled = true             # optional: local touch input for the UI
+touch_device = "/dev/input/event2"
+touch_rotation = 0
+```
+
+The profile is decided when an Android Auto session starts: reconnect to apply a change. Set
+`ui_only = true` to render the Slint UI directly to the selected HDMI connector without binding
+the output to `main`, `cluster`, `aux` or an injected Android Auto display; set `display = ""` in
+that mode. A non-HDMI connector configured explicitly is rejected; if the connector is auto-selected
+and is not HDMI (or the binary was built without `slint-ui`), the UI is disabled with a warning and
+video output keeps working. The overlay is drawn in the top-left 420×132 pixels of the output. With
+`touch_enabled` and `touch_device`, touches inside that rectangle are routed through the same output
+rotation/crop mapping to Slint's pointer input and consumed locally (never sent to the phone). In
+standalone mode there is no Android Auto channel, so touches outside the UI are ignored; with a video
+channel they still go to Android Auto as before. A touchscreen on an output whose display has no
+Android Auto input channel is used for the local UI only.
+
+Build and check it on Linux (Slint 1.13 supports Rust 1.85; the build needs a default system font
+for Slint's glyph embedding, e.g. `fonts-dejavu-core` on Debian/Ubuntu; the Dockerfiles install it):
+
+```sh
+cargo check --features slint-ui
+cargo test --lib --features slint-ui ui_engine
+# release binary through the existing Docker mechanism (example: armv7):
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.armv7.binary --target export --output type=local,dest=./output \
+  --build-arg BUILD_PROFILE=release \
+  --build-arg CARGO_FEATURE_FLAGS="--no-default-features --features wasm-scripting,openssl-backend,slint-ui" .
+# armv6: --features openssl-backend,slint-ui (no wasm-scripting)
+# riscv64: --features wasm-scripting,openssl-backend,slint-ui
+```
+
+The `ui_engine` module is still usable directly from Rust on the same thread (Slint components are
+not `Send`): `UiEngine::new(420, 132)` + `update_vehicle_status()` + `render()` returns premultiplied
+RGBA pixels. Without `--features slint-ui` none of the Slint crates are compiled and the module does
+not exist.
+
+#### Prototype-only WASM UI-state harness (`tools/slint-wasm-test`)
+
+The isolated prototype in `tools/slint-wasm-test/` demonstrates a `wasm32-wasip2` UI-state
+script emitting deterministic speed, rpm, temperature, gear, parking-brake and status
+updates over a narrow WIT interface, with the native test host applying them through a
+small adapter to the existing `ui/vehicle_status.slint` component (reusing
+`src/ui_engine.rs` verbatim). It is **test-only**: the guest is not a production WASM hook,
+the main `aa-proxy-rs` Cargo package/default build does not depend on it, and no WASM
+runtime or bridge is wired into the production UI, DRM, touch, or lifecycle paths. Build
+and run it with `rustup target add wasm32-wasip2` followed by
+`tools/slint-wasm-test/run.sh`; see `tools/slint-wasm-test/README.md` for details.
 
 ## Stand-alone Usage
 

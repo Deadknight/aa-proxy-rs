@@ -1,0 +1,120 @@
+// Minimal vehicle status card for the optional Slint UI spike (feature `slint-ui`).
+// Rendered offscreen by the Slint software renderer; keep it free of images, platform
+// widgets and effects so it stays cheap on the embedded boards.
+
+export component VehicleStatus inherits Window {
+    background: transparent;
+
+    in property <string> speed-text: "-- km/h";
+    in property <string> rpm-text: "-- rpm";
+    in property <string> gear-text: "Gear --";
+    in property <string> status-text: "Vehicle status";
+    in property <bool> parking-brake: false;
+    in-out property <int> click-count: 0;
+
+    Rectangle {
+        x: 12px;
+        y: 12px;
+        width: parent.width - 24px;
+        height: parent.height - 24px;
+        background: #101620e6;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: #00c8ffcc;
+
+        Text {
+            x: 16px;
+            y: 8px;
+            width: parent.width - 32px;
+            height: 20px;
+            text: root.status-text;
+            color: #f5faffcc;
+            font-size: 14px;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            x: 16px;
+            y: 30px;
+            width: 180px;
+            height: 44px;
+            text: root.speed-text;
+            color: #f5faff;
+            font-size: 32px;
+            font-weight: 700;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            x: 204px;
+            y: 30px;
+            width: 160px;
+            height: 44px;
+            text: root.rpm-text;
+            color: #f5faff;
+            font-size: 24px;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            x: 16px;
+            y: 78px;
+            width: 180px;
+            height: 24px;
+            text: root.gear-text;
+            color: #00c8ff;
+            font-size: 16px;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            x: parent.width - 124px;
+            y: 8px;
+            width: 108px;
+            height: 20px;
+            text: "Touch " + root.click-count;
+            color: #00c8ff;
+            font-size: 14px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Rectangle {
+            x: parent.width - 88px;
+            y: 76px;
+            width: 72px;
+            height: 24px;
+            visible: root.parking-brake;
+            background: #d94b4b;
+            border-radius: 6px;
+
+            Text {
+                width: 100%;
+                height: 100%;
+                text: "PARK";
+                color: #ffffff;
+                font-size: 13px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => {
+                root.click-count += 1;
+            }
+        }
+    }
+}

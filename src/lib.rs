@@ -57,6 +57,8 @@ pub mod ssl;
 pub mod ssl_openssl;
 pub mod ssl_rustls;
 pub mod touch;
+#[cfg(feature = "slint-ui")]
+pub mod ui_engine;
 pub mod usb_functionfs;
 pub mod usb_stream;
 pub mod v4l2_m2m;
