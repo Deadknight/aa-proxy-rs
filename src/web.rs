@@ -107,6 +107,15 @@ const CERT_SHA_FILENAME: &str = "cert-bundle.sha";
 // module name for logging engine
 const NAME: &str = "<i><bright-black> web: </>";
 
+// Companion may retry the same clock update while reconnecting. Avoid touching the clock,
+// RTC, or night-mode state when the requested value is already current within one second.
+const SYSTEM_TIME_IDEMPOTENCE_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn system_time_is_close(requested: OffsetDateTime, now: OffsetDateTime) -> bool {
+    let delta = requested.unix_timestamp_nanos() - now.unix_timestamp_nanos();
+    delta.abs() <= SYSTEM_TIME_IDEMPOTENCE_TOLERANCE.as_nanos() as i128
+}
+
 #[derive(Debug, Deserialize)]
 pub struct InjectEventData {
     /// eg. "KEYCODE_HOME", "KEYCODE_BACK", "KEYCODE_SEARCH"
@@ -127,71 +136,6 @@ pub struct UpdateConfigEntry {
     /// New value for the configuration key
     pub value: serde_json::Value,
 }
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HdmiOutputUpdate {
-    enabled: Option<bool>,
-    device: Option<String>,
-    display: Option<String>,
-    rotation: Option<u16>,
-    scaling: Option<bool>,
-    crop_enabled: Option<bool>,
-    crop_mode: Option<String>,
-    crop_x: Option<u32>,
-    crop_y: Option<u32>,
-    crop_w: Option<u32>,
-    crop_h: Option<u32>,
-}
-
-#[derive(Debug, Serialize)]
-struct HdmiOutputResponse {
-    enabled: bool,
-    device: String,
-    display: String,
-    rotation: u16,
-    scaling: bool,
-    crop_enabled: bool,
-    crop_mode: String,
-    crop_x: u32,
-    crop_y: u32,
-    crop_w: u32,
-    crop_h: u32,
-    reconnect_required: bool,
-}
-
-fn hdmi_output_response(config: &AppConfig) -> HdmiOutputResponse {
-    HdmiOutputResponse {
-        enabled: config.hdmi_output_enabled,
-        device: config.hdmi_output_device.to_string_lossy().into_owned(),
-        display: config.hdmi_output_display.clone(),
-        rotation: config.hdmi_output_rotation,
-        scaling: config.hdmi_output_scaling,
-        crop_enabled: config.hdmi_output_crop_enabled,
-        crop_mode: config.hdmi_output_crop_mode.clone(),
-        crop_x: config.hdmi_output_crop_x,
-        crop_y: config.hdmi_output_crop_y,
-        crop_w: config.hdmi_output_crop_w,
-        crop_h: config.hdmi_output_crop_h,
-        // HDMI output is configured when an Android Auto session starts, so
-        // changes take effect after reconnecting rather than immediately.
-        reconnect_required: true,
-    }
-}
-
-fn validate_hdmi_output_update(update: &HdmiOutputUpdate) -> std::result::Result<(), String> {
-    if let Some(rotation) = update.rotation {
-        if !matches!(rotation, 0 | 90 | 180 | 270) {
-            return Err("rotation must be one of 0, 90, 180, or 270".to_string());
-        }
-    }
-    if let Some(crop_mode) = &update.crop_mode {
-        if !matches!(crop_mode.as_str(), "percent" | "pixel") {
-            return Err("crop_mode must be either 'percent' or 'pixel'".to_string());
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServerEvent {
     pub topic: String,
@@ -249,7 +193,6 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/", get(index))
         .route("/config", get(get_config).post(set_config))
         .route("/config-entry", post(update_config_entry))
-        .route("/hdmi", get(hdmi_get_handler).put(hdmi_put_handler))
         .route("/config-data", get(get_config_data))
         .route("/config-data-tree", get(get_config_data_tree))
         .route(
@@ -345,6 +288,16 @@ pub fn app(state: Arc<AppState>) -> Router {
             get(display_injection_display_get_handler)
                 .put(display_injection_display_put_handler)
                 .delete(display_injection_display_delete_handler),
+        )
+        .route(
+            "/display-injection/outputs",
+            post(display_injection_output_post_handler),
+        )
+        .route(
+            "/display-injection/outputs/:id",
+            get(display_injection_output_get_handler)
+                .put(display_injection_output_put_handler)
+                .delete(display_injection_output_delete_handler),
         )
         .route("/version", get(version_handler))
         .route("/ws", get(ws_handler))
@@ -2006,6 +1959,77 @@ async fn display_injection_display_delete_handler(
     }
 }
 
+async fn display_injection_output_get_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let path = state.config.read().await.inject_displays_file.clone();
+    match inject_displays::list_displays(path).await {
+        Ok(response) => {
+            if let Some(output) = response
+                .outputs
+                .iter()
+                .find(|output| output.id == id)
+                .cloned()
+            {
+                Json(output).into_response()
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "status": "error",
+                        "message": format!("DRM output not found: {}", id),
+                    })),
+                )
+                    .into_response()
+            }
+        }
+        Err(e) => display_injection_error_response(e),
+    }
+}
+
+async fn display_injection_output_post_handler(
+    State(state): State<Arc<AppState>>,
+    Json(output): Json<inject_displays::DrmOutputProfile>,
+) -> impl IntoResponse {
+    let path = state.config.read().await.inject_displays_file.clone();
+    match inject_displays::add_output(path, output).await {
+        Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
+        Err(e) => display_injection_error_response(e),
+    }
+}
+
+async fn display_injection_output_put_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(output): Json<inject_displays::DrmOutputProfile>,
+) -> impl IntoResponse {
+    let path = state.config.read().await.inject_displays_file.clone();
+    match inject_displays::upsert_output(path, &id, output).await {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => display_injection_error_response(e),
+    }
+}
+
+async fn display_injection_output_delete_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let path = state.config.read().await.inject_displays_file.clone();
+    match inject_displays::delete_output(path, &id).await {
+        Ok(Some(response)) => Json(response).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "status": "error",
+                "message": format!("DRM output not found: {}", id),
+            })),
+        )
+            .into_response(),
+        Err(e) => display_injection_error_response(e),
+    }
+}
+
 async fn media_taps_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let endpoints = state.media_tap_endpoints.read().await.clone();
     if endpoints.is_empty() {
@@ -2540,81 +2564,6 @@ async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(cfg_json)
 }
 
-async fn hdmi_get_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let cfg = state.config.read().await;
-    Json(hdmi_output_response(&cfg))
-}
-
-async fn hdmi_put_handler(
-    State(state): State<Arc<AppState>>,
-    payload: std::result::Result<Json<HdmiOutputUpdate>, axum::extract::rejection::JsonRejection>,
-) -> impl IntoResponse {
-    let Json(update) = match payload {
-        Ok(payload) => payload,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "status": "error",
-                    "message": format!("Invalid HDMI settings JSON: {}", error),
-                })),
-            )
-                .into_response()
-        }
-    };
-
-    if let Err(message) = validate_hdmi_output_update(&update) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "status": "error",
-                "message": message,
-            })),
-        )
-            .into_response();
-    }
-
-    let mut cfg = state.config.write().await;
-    if let Some(enabled) = update.enabled {
-        cfg.hdmi_output_enabled = enabled;
-    }
-    if let Some(device) = update.device {
-        cfg.hdmi_output_device = PathBuf::from(device);
-    }
-    if let Some(display) = update.display {
-        cfg.hdmi_output_display = display;
-    }
-    if let Some(rotation) = update.rotation {
-        cfg.hdmi_output_rotation = rotation;
-    }
-    if let Some(scaling) = update.scaling {
-        cfg.hdmi_output_scaling = scaling;
-    }
-    if let Some(crop_enabled) = update.crop_enabled {
-        cfg.hdmi_output_crop_enabled = crop_enabled;
-    }
-    if let Some(crop_mode) = update.crop_mode {
-        cfg.hdmi_output_crop_mode = crop_mode;
-    }
-    if let Some(crop_x) = update.crop_x {
-        cfg.hdmi_output_crop_x = crop_x;
-    }
-    if let Some(crop_y) = update.crop_y {
-        cfg.hdmi_output_crop_y = crop_y;
-    }
-    if let Some(crop_w) = update.crop_w {
-        cfg.hdmi_output_crop_w = crop_w;
-    }
-    if let Some(crop_h) = update.crop_h {
-        cfg.hdmi_output_crop_h = crop_h;
-    }
-
-    // AppConfig::save updates the existing TOML document, retaining unrelated
-    // configuration and avoiding the restart/reconnect action side effect.
-    cfg.save((*state.config_file).clone());
-    Json(hdmi_output_response(&cfg)).into_response()
-}
-
 async fn get_config_data(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let cfg = merged_config_json(&state).await;
     Json(cfg.to_flat_config_data())
@@ -2653,6 +2602,10 @@ pub async fn set_time_handler(body: RawBody) -> impl IntoResponse {
 
     // Convert to UTC
     let utc = parsed.to_offset(time::UtcOffset::UTC);
+
+    if system_time_is_close(utc, OffsetDateTime::now_utc()) {
+        return (StatusCode::OK, format!("System time set to {utc}")).into_response();
+    }
 
     // Set system time via libc::clock_settime()
     // Requires CAP_SYS_TIME or root privileges
@@ -3477,11 +3430,11 @@ mod tests {
     #[test]
     fn config_number_fields_render_as_numeric_inputs() {
         let mut section = ConfigValues {
-            title: "HDMI".to_string(),
+            title: "Numeric".to_string(),
             ..ConfigValues::default()
         };
         section.values.insert(
-            "hdmi_output_crop_x".to_string(),
+            "sample_number".to_string(),
             ConfigValue {
                 typ: "number".to_string(),
                 ..ConfigValue::default()
@@ -3498,113 +3451,37 @@ mod tests {
             titles: vec![section],
         });
         assert!(html.contains(
-            r#"<input type="number" step="any" inputmode="decimal" id="hdmi_output_crop_x" />"#
+            r#"<input type="number" step="any" inputmode="decimal" id="sample_number" />"#
         ));
         assert!(html.contains(
             r#"<input type="number" step="1" inputmode="numeric" id="wifi_channel" />"#
         ));
     }
 
-    #[tokio::test]
-    async fn hdmi_api_returns_settings_shape_and_persists_partial_updates() {
-        let mut state = test_state().await;
-        let config_path = std::env::temp_dir().join(format!(
-            "aa-proxy-rs-test-hdmi-{}-{}.toml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        Arc::get_mut(&mut state).unwrap().config_file = Arc::new(config_path.clone());
-        state.config.write().await.stats_interval = 37;
-
-        let response = hdmi_get_handler(State(state.clone())).await.into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let value: Value =
-            serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
-        for key in [
-            "enabled",
-            "device",
-            "display",
-            "rotation",
-            "scaling",
-            "crop_enabled",
-            "crop_mode",
-            "crop_x",
-            "crop_y",
-            "crop_w",
-            "crop_h",
-            "reconnect_required",
-        ] {
-            assert!(value.get(key).is_some(), "missing {key}");
-        }
-        assert_eq!(value["reconnect_required"], true);
-
-        let response = hdmi_put_handler(
-            State(state.clone()),
-            Ok(Json(HdmiOutputUpdate {
-                enabled: Some(true),
-                rotation: Some(90),
-                crop_mode: Some("pixel".to_string()),
-                crop_x: Some(12),
-                ..HdmiOutputUpdate::default()
-            })),
+    #[test]
+    fn system_time_idempotence_tolerance() {
+        let now = OffsetDateTime::parse(
+            "2026-12-29T06:00:00Z",
+            &time::format_description::well_known::Rfc3339,
         )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let value: Value =
-            serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
-        assert_eq!(value["enabled"], true);
-        assert_eq!(value["rotation"], 90);
-        assert_eq!(value["crop_mode"], "pixel");
-        assert_eq!(value["crop_x"], 12);
-        assert_eq!(value["crop_y"], 0);
-        assert_eq!(value["reconnect_required"], true);
+        .unwrap();
 
-        let cfg = state.config.read().await;
-        assert_eq!(cfg.stats_interval, 37);
-        assert_eq!(cfg.hdmi_output_device, PathBuf::from("/dev/dri/card0"));
-        assert_eq!(cfg.hdmi_output_display, "main");
-        drop(cfg);
-        let persisted = AppConfig::load(config_path.clone()).unwrap();
-        assert!(persisted.hdmi_output_enabled);
-        assert_eq!(persisted.hdmi_output_rotation, 90);
-        assert_eq!(persisted.hdmi_output_crop_mode, "pixel");
-        assert_eq!(persisted.hdmi_output_crop_x, 12);
-        assert_eq!(persisted.stats_interval, 37);
-        let _ = std::fs::remove_file(config_path);
-    }
-
-    #[tokio::test]
-    async fn hdmi_api_rejects_invalid_rotation_and_crop_mode_as_json() {
-        let state = test_state().await;
-        for (update, expected_message) in [
-            (
-                HdmiOutputUpdate {
-                    rotation: Some(45),
-                    ..HdmiOutputUpdate::default()
-                },
-                "rotation must be one of 0, 90, 180, or 270",
-            ),
-            (
-                HdmiOutputUpdate {
-                    crop_mode: Some("stretch".to_string()),
-                    ..HdmiOutputUpdate::default()
-                },
-                "crop_mode must be either 'percent' or 'pixel'",
-            ),
-        ] {
-            let response = hdmi_put_handler(State(state.clone()), Ok(Json(update)))
-                .await
-                .into_response();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            let value: Value =
-                serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
-            assert_eq!(value["status"], "error");
-            assert_eq!(value["message"], expected_message);
-        }
+        assert!(system_time_is_close(
+            now + time::Duration::milliseconds(999),
+            now
+        ));
+        assert!(system_time_is_close(
+            now - time::Duration::milliseconds(999),
+            now
+        ));
+        assert!(!system_time_is_close(
+            now + time::Duration::milliseconds(1001),
+            now
+        ));
+        assert!(!system_time_is_close(
+            now - time::Duration::milliseconds(1001),
+            now
+        ));
     }
 
     #[test]

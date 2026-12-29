@@ -1,8 +1,8 @@
 //! Direct DRM/KMS output for decoded Android Auto video frames.
 //!
 //! This is intentionally a small legacy-KMS path: one connected connector, one CRTC,
-//! and one dumb XRGB8888 framebuffer. It avoids X11/Wayland and only exists when the
-//! HDMI output option is enabled.
+//! and one dumb XRGB8888 framebuffer. It avoids X11/Wayland and only exists when an
+//! enabled physical output is configured.
 
 use rusty_h264::YuvFrame;
 use simplelog::*;
@@ -534,7 +534,7 @@ impl DrmDevice {
             let dimensions = (rotated_width, rotated_height);
             if self.last_unscaled_mismatch != Some(dimensions) {
                 warn!(
-                    "<yellow>HDMI DRM/KMS:</> hdmi_output_scaling=false is copying the rotated crop 1:1 centered in the target; crop={}x{} rotates to {}x{}, target={}x{}. Excess crop pixels are center-clipped and the remaining target area is black",
+                    "<yellow>DRM/KMS:</> scaling=false is copying the rotated crop 1:1 centered in the target; crop={}x{} rotates to {}x{}, target={}x{}. Excess crop pixels are center-clipped and the remaining target area is black",
                     crop_w,
                     crop_h,
                     rotated_width,
@@ -920,38 +920,6 @@ pub struct OutputConfig {
     pub crop_h: usize,
     pub source_width_margin: usize,
     pub source_height_margin: usize,
-}
-
-pub fn configure(
-    path: &Path,
-    channels: impl IntoIterator<Item = u8>,
-    rotation: u16,
-    scaling: bool,
-    crop_enabled: bool,
-    crop_mode: &str,
-    crop_x: usize,
-    crop_y: usize,
-    crop_w: usize,
-    crop_h: usize,
-    source_width_margin: usize,
-    source_height_margin: usize,
-) -> bool {
-    configure_outputs(vec![OutputConfig {
-        id: "legacy-hdmi".to_string(),
-        path: path.to_path_buf(),
-        connector: String::new(),
-        channels: channels.into_iter().collect(),
-        rotation,
-        scaling,
-        crop_enabled,
-        crop_mode: crop_mode.to_string(),
-        crop_x,
-        crop_y,
-        crop_w,
-        crop_h,
-        source_width_margin,
-        source_height_margin,
-    }])
 }
 
 pub fn configure_outputs(configs: Vec<OutputConfig>) -> bool {

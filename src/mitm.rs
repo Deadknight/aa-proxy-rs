@@ -2350,10 +2350,6 @@ fn hu_input_report_timestamp(pkt: &Packet, input_channel: Option<u8>) -> Option<
         .filter(|timestamp| *timestamp != 0)
 }
 
-fn is_input_report_packet(pkt: &Packet) -> bool {
-    pkt.payload.len() >= 2
-        && u16::from_be_bytes([pkt.payload[0], pkt.payload[1]]) == INPUT_MESSAGE_INPUT_REPORT as u16
-}
 fn is_injected_input_binding_request(pkt: &Packet, input_channels: &HashSet<u8>) -> bool {
     pkt.payload.len() >= 2
         && input_channels.contains(&pkt.channel)
@@ -2377,52 +2373,6 @@ fn build_input_binding_response(channel: u8) -> Result<Packet> {
         final_length: None,
         payload,
     })
-}
-
-fn log_touch_input_stage(proxy_type: ProxyType, stage: &str, pkt: &Packet) {
-    if proxy_type != ProxyType::MobileDevice || !is_input_report_packet(pkt) {
-        return;
-    }
-
-    let Ok(report) = InputReport::parse_from_bytes(&pkt.payload[2..]) else {
-        info!(
-            "{} touch trace stage={} channel={:#04x} flags={:#04x} malformed InputReport payload_len={}",
-            get_name(proxy_type),
-            stage,
-            pkt.channel,
-            pkt.flags,
-            pkt.payload.len()
-        );
-        return;
-    };
-
-    let Some(touch) = report.touch_event.as_ref() else {
-        info!(
-            "{} touch trace stage={} channel={:#04x} flags={:#04x} InputReport has no touch_event timestamp={}",
-            get_name(proxy_type),
-            stage,
-            pkt.channel,
-            pkt.flags,
-            report.timestamp()
-        );
-        return;
-    };
-
-    let pointer = touch.pointer_data.first();
-    info!(
-        "{} touch trace stage={} channel={:#04x} flags={:#04x} timestamp={} action={:?} action_index={} pointer=({}, {}) id={} payload_len={}",
-        get_name(proxy_type),
-        stage,
-        pkt.channel,
-        pkt.flags,
-        report.timestamp(),
-        touch.action(),
-        touch.action_index(),
-        pointer.map(|p| p.x()).unwrap_or_default(),
-        pointer.map(|p| p.y()).unwrap_or_default(),
-        pointer.map(|p| p.pointer_id()).unwrap_or_default(),
-        pkt.payload.len()
-    );
 }
 
 /// packet modification hook
@@ -4128,19 +4078,8 @@ pub async fn pkt_modify_hook(
                 &cfg.overlay_v4l2_encoder,
                 &ctx.injected_media_profile_ids,
             );
-            crate::overlay::register_hdmi_output_from_sdr(
+            crate::overlay::register_outputs_from_sdr(
                 &msg,
-                cfg.hdmi_output_enabled,
-                &cfg.hdmi_output_device,
-                &cfg.hdmi_output_display,
-                cfg.hdmi_output_rotation,
-                cfg.hdmi_output_scaling,
-                cfg.hdmi_output_crop_enabled,
-                &cfg.hdmi_output_crop_mode,
-                cfg.hdmi_output_crop_x as usize,
-                cfg.hdmi_output_crop_y as usize,
-                cfg.hdmi_output_crop_w as usize,
-                cfg.hdmi_output_crop_h as usize,
                 cfg.overlay_hw_accel,
                 &cfg.overlay_v4l2_decoder,
                 &cfg.overlay_v4l2_encoder,
@@ -5083,7 +5022,6 @@ pub async fn proxy<D: IoDeviceTrait>(
         }
         // handling data from opposite device's thread, which needs to be transmitted
         Some(mut pkt) = rx.recv() => {
-            log_touch_input_stage(proxy_type, "rx->hook", &pkt);
             #[cfg(feature = "wasm-scripting")]
             if let Some(source) = local_audio_source.as_mut() {
                 let (stop, _) = source.observe(&pkt, false);
@@ -5345,16 +5283,7 @@ pub async fn proxy<D: IoDeviceTrait>(
                     tx.send(pkt).await?;
                 }
                 PacketAction::Forward => {
-                    let touch_report = is_input_report_packet(&pkt);
                     pkt.encrypt_payload(&mut mem_buf, &mut ssl_conn).await?;
-                    if touch_report {
-                        info!(
-                            "{} touch trace stage=raw->endpoint channel={:#04x} encrypted_payload_len={}",
-                            get_name(proxy_type),
-                            pkt.channel,
-                            pkt.payload.len()
-                        );
-                    }
                     let _ =
                         pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt, &cfg, Some(&ctx.debug_channel_kinds)).await;
                     ssl_trace_record_packet(
@@ -5481,7 +5410,6 @@ pub async fn proxy<D: IoDeviceTrait>(
                     ws_event_tx.clone(),
                 )
                 .await?;
-                log_touch_input_stage(proxy_type, "dec->endpoint", &pkt);
                 let _ = pkt_debug_with_full_frame(
                         proxy_type,
                         HexdumpLevel::DecryptedInput,
@@ -5492,17 +5420,13 @@ pub async fn proxy<D: IoDeviceTrait>(
                     )
                     .await;
                     match action {
-                        PacketAction::Drop => {
-                            log_touch_input_stage(proxy_type, "drop->endpoint", &pkt);
-                        }
+                        PacketAction::Drop => {}
                         PacketAction::SendBack => {
-                            log_touch_input_stage(proxy_type, "sendback->endpoint", &pkt);
                             tx.send(pkt).await?;
                         }
                         PacketAction::Forward => {
                             let emit_pending_metadata_after_forward =
                                 should_emit_pending_map_album_art_metadata(proxy_type, &pkt, &cfg);
-                            log_touch_input_stage(proxy_type, "forward->queue", &pkt);
 
                             tx.send(pkt).await?;
 

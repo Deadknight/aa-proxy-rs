@@ -178,7 +178,7 @@ pub struct InjectDisplaysFile {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub displays: Vec<InjectDisplayProfile>,
-    /// Optional direct DRM/KMS outputs. Empty keeps the legacy hdmi_output_* config path.
+    /// Optional direct DRM/KMS outputs. Each enabled entry configures one physical output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<DrmOutputProfile>,
 }
@@ -391,6 +391,23 @@ fn generate_display_id(file: &InjectDisplaysFile, display_type: DisplayType) -> 
     format!("{}-{}", prefix, chrono::Local::now().timestamp())
 }
 
+fn generate_output_id(file: &InjectDisplaysFile) -> String {
+    let existing: HashSet<&str> = file
+        .outputs
+        .iter()
+        .map(|output| output.id.as_str())
+        .collect();
+
+    for index in 1..=9999 {
+        let candidate = format!("output-{}", index);
+        if !existing.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+
+    format!("output-{}", chrono::Local::now().timestamp())
+}
+
 fn validate_profile(profile: &InjectDisplayProfile) -> Result<()> {
     if profile.id.trim().is_empty() {
         return Err(anyhow!("display id must not be empty"));
@@ -423,9 +440,33 @@ fn validate_profile(profile: &InjectDisplayProfile) -> Result<()> {
     Ok(())
 }
 
+fn validate_output(output: &DrmOutputProfile) -> Result<()> {
+    if output.id.trim().is_empty() {
+        return Err(anyhow!("output id must not be empty"));
+    }
+    if !matches!(output.rotation, 0 | 90 | 180 | 270) {
+        return Err(anyhow!("output rotation must be one of 0, 90, 180, or 270"));
+    }
+    if !matches!(output.touch_rotation, 0 | 90 | 180 | 270) {
+        return Err(anyhow!(
+            "output touch_rotation must be one of 0, 90, 180, or 270"
+        ));
+    }
+    if !matches!(output.crop_mode.as_str(), "percent" | "pixel") {
+        return Err(anyhow!(
+            "output crop_mode must be either 'percent' or 'pixel'"
+        ));
+    }
+    if output.touch_width < 0 || output.touch_height < 0 {
+        return Err(anyhow!("output touch dimensions must not be negative"));
+    }
+    Ok(())
+}
+
 fn validate_file(file: &InjectDisplaysFile) -> Result<()> {
     let mut ids = HashSet::new();
     let mut cluster_count = 0usize;
+    let mut output_ids = HashSet::new();
 
     for profile in &file.displays {
         validate_profile(profile)
@@ -435,6 +476,13 @@ fn validate_file(file: &InjectDisplaysFile) -> Result<()> {
         }
         if profile.display_type == DisplayType::DISPLAY_TYPE_CLUSTER {
             cluster_count += 1;
+        }
+    }
+
+    for output in &file.outputs {
+        validate_output(output).with_context(|| format!("invalid DRM output '{}'", output.id))?;
+        if !output_ids.insert(output.id.as_str()) {
+            return Err(anyhow!("duplicate DRM output id: {}", output.id));
         }
     }
 
@@ -592,9 +640,95 @@ pub async fn delete_display(path: PathBuf, id: &str) -> Result<Option<InjectDisp
     Ok(Some(response_for(&path, file)))
 }
 
+pub async fn add_output(
+    path: PathBuf,
+    mut output: DrmOutputProfile,
+) -> Result<InjectDisplaysResponse> {
+    let mut file = read_inject_displays_file(&path).await?;
+
+    if output.id.trim().is_empty() {
+        output.id = generate_output_id(&file);
+    } else {
+        output.id = normalize_id(&output.id);
+    }
+
+    if file.outputs.iter().any(|existing| existing.id == output.id) {
+        return Err(anyhow!("DRM output id already exists: {}", output.id));
+    }
+
+    file.outputs.push(output);
+    write_inject_displays_file(&path, &file).await?;
+    Ok(response_for(&path, file))
+}
+
+pub async fn upsert_output(
+    path: PathBuf,
+    id: &str,
+    mut output: DrmOutputProfile,
+) -> Result<InjectDisplaysResponse> {
+    let mut file = read_inject_displays_file(&path).await?;
+    let old_id = normalize_id(id);
+    let new_id = if output.id.trim().is_empty() {
+        old_id.clone()
+    } else {
+        normalize_id(&output.id)
+    };
+
+    if new_id != old_id && file.outputs.iter().any(|existing| existing.id == new_id) {
+        return Err(anyhow!("DRM output id already exists: {}", new_id));
+    }
+
+    output.id = new_id;
+    if let Some(existing) = file
+        .outputs
+        .iter_mut()
+        .find(|existing| existing.id == old_id)
+    {
+        *existing = output;
+    } else {
+        file.outputs.push(output);
+    }
+
+    write_inject_displays_file(&path, &file).await?;
+    Ok(response_for(&path, file))
+}
+
+pub async fn delete_output(path: PathBuf, id: &str) -> Result<Option<InjectDisplaysResponse>> {
+    let mut file = read_inject_displays_file(&path).await?;
+    let before = file.outputs.len();
+    let id = normalize_id(id);
+    file.outputs.retain(|output| output.id != id);
+
+    if file.outputs.len() == before {
+        return Ok(None);
+    }
+
+    write_inject_displays_file(&path, &file).await?;
+    Ok(Some(response_for(&path, file)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::DrmOutputProfile;
+    use super::{validate_output, DrmOutputProfile};
+
+    #[test]
+    fn drm_output_validation_rejects_invalid_rotation_and_crop_mode() {
+        let mut output = DrmOutputProfile {
+            id: "hdmi-1".to_string(),
+            ..DrmOutputProfile::default()
+        };
+
+        output.rotation = 45;
+        assert!(validate_output(&output).is_err());
+
+        output.rotation = 0;
+        output.crop_mode = "invalid".to_string();
+        assert!(validate_output(&output).is_err());
+
+        output.crop_mode = "percent".to_string();
+        output.touch_width = -1;
+        assert!(validate_output(&output).is_err());
+    }
 
     #[test]
     fn drm_output_touch_rotation_defaults_to_zero() {

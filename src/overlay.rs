@@ -453,9 +453,9 @@ fn display_overlay_id(
     }
 }
 
-/// Set at ServiceDiscoveryResponse time from overlay/HDMI pipeline configuration. While `false`
+/// Set at ServiceDiscoveryResponse time from overlay/DRM pipeline configuration. While `false`
 /// every hook in this module returns immediately (single relaxed atomic load: no locks, no file
-/// access), so the default build behaves exactly like one without the overlay or HDMI output.
+/// access), so the default build behaves exactly like one without the overlay or physical output.
 /// Decided once per session on purpose: toggling mid-session would switch between re-encoded and
 /// original H.264 streams.
 static SESSION_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -1557,7 +1557,7 @@ pub fn register_video_channels_from_sdr(
     }
 }
 
-fn hdmi_display_selected(
+fn output_display_selected(
     selector: &str,
     display_type: DisplayType,
     injected_id: Option<&String>,
@@ -1574,7 +1574,7 @@ fn hdmi_display_selected(
     }
     injected_id.is_some_and(|id| id.eq_ignore_ascii_case(selector))
 }
-fn hdmi_candidates(
+fn output_candidates(
     sdr: &ServiceDiscoveryResponse,
     display_selector: &str,
     injected_display_ids: &HashMap<u8, String>,
@@ -1591,7 +1591,7 @@ fn hdmi_candidates(
         let is_video = sink.available_type() == MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP
             || !sink.video_configs.is_empty();
         if !is_video
-            || !hdmi_display_selected(
+            || !output_display_selected(
                 display_selector,
                 sink.display_type(),
                 injected_display_ids.get(&ch),
@@ -1626,22 +1626,11 @@ fn hdmi_candidates(
     candidates
 }
 
-/// Registers direct DRM/KMS output as another consumer of the existing H.264 decode pipeline.
+/// Registers configured DRM/KMS outputs as consumers of the existing H.264 decode pipeline.
 /// With overlay disabled this enables decode only and forwards the original H.264 frame unchanged
-/// to the HU; HDMI therefore does not alter the AA stream by default.
-pub fn register_hdmi_output_from_sdr(
+/// to the HU.
+pub fn register_outputs_from_sdr(
     sdr: &ServiceDiscoveryResponse,
-    enabled: bool,
-    device: &Path,
-    display_selector: &str,
-    rotation: u16,
-    scaling: bool,
-    crop_enabled: bool,
-    crop_mode: &str,
-    crop_x: usize,
-    crop_y: usize,
-    crop_w: usize,
-    crop_h: usize,
     hw_accel: crate::config::OverlayHwAccel,
     v4l2_decoder: &str,
     v4l2_encoder: &str,
@@ -1657,7 +1646,12 @@ pub fn register_hdmi_output_from_sdr(
             );
             crate::inject_displays::InjectDisplaysFile::default()
         });
-    if !enabled && !display_file.outputs.iter().any(|output| output.enabled) {
+    let outputs: Vec<_> = display_file
+        .outputs
+        .iter()
+        .filter(|output| output.enabled)
+        .collect();
+    if outputs.is_empty() {
         crate::drm_output::disable();
         if !SESSION_OVERLAY_ENABLED.load(Ordering::Acquire) {
             SESSION_ENABLED.store(false, Ordering::Release);
@@ -1684,60 +1678,13 @@ pub fn register_hdmi_output_from_sdr(
             )
         })
         .collect();
-    if !display_file.outputs.is_empty() {
-        let mut output_configs = Vec::new();
-        for output in display_file.outputs.iter().filter(|output| output.enabled) {
-            let candidates = hdmi_candidates(
-                sdr,
-                &output.display,
-                injected_display_ids,
-                &configured_margins,
-            );
-            let Some((source_width_margin, source_height_margin)) = candidates
-                .iter()
-                .find(|candidate| candidate.1)
-                .map(|candidate| (candidate.2, candidate.3))
-                .or_else(|| {
-                    candidates
-                        .first()
-                        .map(|candidate| (candidate.2, candidate.3))
-                })
-            else {
-                warn!(
-                    "DRM/KMS: output {} has no video channel for display {:?}",
-                    output.id, output.display
-                );
-                continue;
-            };
-            let channels: HashSet<u8> = candidates.iter().map(|candidate| candidate.0).collect();
-            output_configs.push(crate::drm_output::OutputConfig {
-                id: output.id.clone(),
-                path: output.device.clone(),
-                connector: output.connector.clone(),
-                channels,
-                rotation: output.rotation,
-                scaling: output.scaling,
-                crop_enabled: output.crop_enabled,
-                crop_mode: output.crop_mode.clone(),
-                crop_x: output.crop_x as usize,
-                crop_y: output.crop_y as usize,
-                crop_w: output.crop_w as usize,
-                crop_h: output.crop_h as usize,
-                source_width_margin,
-                source_height_margin,
-            });
-        }
-        if output_configs.is_empty() || !crate::drm_output::configure_outputs(output_configs) {
-            crate::drm_output::disable();
-            return;
-        }
-        if SESSION_OVERLAY_ENABLED.load(Ordering::Acquire) {
-            return;
-        }
-    } else {
-        let candidates = hdmi_candidates(
+
+    let mut output_configs = Vec::new();
+    let mut channels = HashSet::new();
+    for output in outputs {
+        let candidates = output_candidates(
             sdr,
-            display_selector,
+            &output.display,
             injected_display_ids,
             &configured_margins,
         );
@@ -1752,59 +1699,34 @@ pub fn register_hdmi_output_from_sdr(
             })
         else {
             warn!(
-                "HDMI DRM/KMS: no video channel matched display selector {:?}",
-                display_selector
+                "DRM/KMS: output {} has no video channel for display {:?}",
+                output.id, output.display
             );
-            return;
+            continue;
         };
-        let channels: Vec<u8> = candidates.iter().map(|candidate| candidate.0).collect();
-        if !crate::drm_output::configure(
-            device,
-            channels.iter().copied(),
-            rotation,
-            scaling,
-            crop_enabled,
-            crop_mode,
-            crop_x,
-            crop_y,
-            crop_w,
-            crop_h,
+        channels.extend(candidates.iter().map(|candidate| candidate.0));
+        output_configs.push(crate::drm_output::OutputConfig {
+            id: output.id.clone(),
+            path: output.device.clone(),
+            connector: output.connector.clone(),
+            channels: candidates.iter().map(|candidate| candidate.0).collect(),
+            rotation: output.rotation,
+            scaling: output.scaling,
+            crop_enabled: output.crop_enabled,
+            crop_mode: output.crop_mode.clone(),
+            crop_x: output.crop_x as usize,
+            crop_y: output.crop_y as usize,
+            crop_w: output.crop_w as usize,
+            crop_h: output.crop_h as usize,
             source_width_margin,
             source_height_margin,
-        ) {
-            return;
-        }
+        });
     }
-    if SESSION_OVERLAY_ENABLED.load(Ordering::Acquire) {
+
+    if output_configs.is_empty() || !crate::drm_output::configure_outputs(output_configs) {
+        crate::drm_output::disable();
         return;
     }
-    let channels: Vec<u8> = if !display_file.outputs.is_empty() {
-        display_file
-            .outputs
-            .iter()
-            .filter(|output| output.enabled)
-            .flat_map(|output| {
-                hdmi_candidates(
-                    sdr,
-                    &output.display,
-                    injected_display_ids,
-                    &configured_margins,
-                )
-            })
-            .map(|candidate| candidate.0)
-            .collect()
-    } else {
-        hdmi_candidates(
-            sdr,
-            display_selector,
-            injected_display_ids,
-            &configured_margins,
-        )
-        .iter()
-        .map(|candidate| candidate.0)
-        .collect()
-    };
-
     if SESSION_OVERLAY_ENABLED.load(Ordering::Acquire) {
         return;
     }
@@ -4534,24 +4456,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hdmi_display_selector_matches_main_and_profile_ids() {
-        assert!(hdmi_display_selected(
+    fn output_display_selector_matches_main_and_profile_ids() {
+        assert!(output_display_selected(
             "main",
             DisplayType::DISPLAY_TYPE_MAIN,
             None
         ));
-        assert!(!hdmi_display_selected(
+        assert!(!output_display_selected(
             "main",
             DisplayType::DISPLAY_TYPE_CLUSTER,
             None
         ));
         let id = "aux-1".to_string();
-        assert!(hdmi_display_selected(
+        assert!(output_display_selected(
             "aux-1",
             DisplayType::DISPLAY_TYPE_AUXILIARY,
             Some(&id)
         ));
-        assert!(!hdmi_display_selected(
+        assert!(!output_display_selected(
             "aux-2",
             DisplayType::DISPLAY_TYPE_AUXILIARY,
             Some(&id)

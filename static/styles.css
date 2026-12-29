@@ -2202,7 +2202,7 @@ html {background-color:#0a0e14;}
 .sdr-info-service summary:hover,#sdr-info-raw-panel summary:hover{color:#93eadf}
 .sdr-info-card .sdr-info-subsection h4{color:#9be2d8}
 
-/* Configuration section rail and HDMI output page. */
+/* Configuration section rail. */
 .config-page-shell { position: relative; width: 100%; max-width: 1100px; }
 .config-section-nav {
   position: fixed;
@@ -2287,36 +2287,6 @@ body.show-advanced .config-section-nav-item[data-advanced="true"] { display: blo
   border: 0;
 }
 
-.hdmi-page .hdmi-form { padding: 1.2rem; }
-.hdmi-page .hdmi-form select {
-  display: block;
-  width: 100%;
-  min-height: 44px;
-  margin-top: 0.35rem;
-  color: #f2f5f8;
-  background: rgba(5, 12, 22, 0.66);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  font-size: 16px;
-}
-.hdmi-page .hdmi-form select:focus-visible {
-  outline: 2px solid #74ede0;
-  outline-offset: 2px;
-}
-.hdmi-crop {
-  margin: 1.2rem 0 0;
-  padding: 1rem;
-  border: 1px solid rgba(20, 184, 166, 0.18);
-  border-radius: 12px;
-  background: rgba(5, 12, 22, 0.25);
-}
-.hdmi-crop legend {
-  padding: 0 0.45rem;
-  color: #e6edf3;
-  font-weight: 600;
-}
-.hdmi-crop .tool-switch-row { margin-bottom: 0.75rem; }
-.hdmi-guidance { color: #b8cbd4; max-width: 75ch; }
-
 @media (max-width: 900px) {
   .config-section-nav {
     position: sticky;
@@ -2360,8 +2330,6 @@ body.show-advanced .config-section-nav-item[data-advanced="true"] { display: blo
     transform: translateY(0);
   }
   .config-section-nav-item:focus-visible { outline-offset: 2px; }
-  .hdmi-page .hdmi-form { padding: 1rem; }
-  .hdmi-crop { padding: 0.8rem; }
 }
 /* Vector Canvas background. The editable text remains a separate HTML overlay. */
 .aa-preview-frame .aa-preview-canvas {position:absolute;inset:0;display:block;width:100%;height:100%;pointer-events:none;z-index:0;}
@@ -2384,6 +2352,7 @@ body.show-advanced .config-section-nav-item[data-advanced="true"] { display: blo
 .di-page .di-global-copy small {font-size:.79rem;color:#a7bdc9;}
 .di-page .di-rules {font-size:.84rem;color:#bacad5;margin:0 0 16px;line-height:1.5;}
 .di-page .di-section-panel {margin:0 0 16px;}
+.di-page .di-section-help {display:block;color:#a7bdc9;font-size:.78rem;font-weight:400;margin-top:4px;line-height:1.4;max-width:62ch;}
 .di-page .di-cards {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr));gap:14px;}
 .di-page .di-card {border:1px solid rgba(20,184,166,.25);border-radius:13px;padding:15px;background:rgba(5,12,22,.35);min-width:0;}
 .di-page .di-card-head {display:flex;align-items:flex-start;justify-content:space-between;gap:12px;}
@@ -2416,7 +2385,7 @@ body.show-advanced .config-section-nav-item[data-advanced="true"] { display: blo
 .di-page .di-editor-header button {padding:5px 11px;}
 .di-page .di-editor form {display:flex;flex-direction:column;gap:15px;}
 .di-page .di-editor form > label:not(.di-toggle-row):not(.di-keep) {display:block;}
-.di-page .di-editor input[type=text] {height:47px;padding:9px 12px;}
+.di-page .di-editor input[type=text],.di-page .di-editor select {height:47px;padding:9px 12px;min-width:0;width:100%;}
 .di-page .di-number-grid {display:grid;gap:12px;min-width:0;}
 .di-page .di-cols-2 {grid-template-columns:repeat(2,minmax(0,1fr));}
 .di-page fieldset.di-choice-group,.di-page fieldset.di-insets {display:block!important;border:1px solid rgba(20,184,166,.18);padding:13px;border-radius:10px;margin:0;min-width:0;background:rgba(5,12,22,.25);}

@@ -488,57 +488,22 @@ fn run_device_blocking(
         y: min_y,
         ..TouchState::default()
     };
-    let mut received_events = 0u64;
-    let mut emitted_samples = 0u64;
-    let mut logged_first_event = false;
-    let mut logged_first_sample = false;
-    info!(
-        "{} output={} event reader started (blocking libc read; no poll)",
-        NAME, id
-    );
     loop {
         if tx.is_closed() {
-            warn!(
-                "{} output={} event reader stopped: packet receiver closed (events={}, samples={})",
-                NAME, id, received_events, emitted_samples
-            );
+            warn!("{} output={} event reader stopped: packet receiver closed", NAME, id);
             return;
         }
         let (event_type, event_code, event_value) = match read_raw_input_event(device.as_raw_fd()) {
             Ok(event) => event,
             Err(err) => {
                 warn!(
-                    "{} output={} event reader stopped: evdev read failed after {} events/{} samples: {}",
-                    NAME, id, received_events, emitted_samples, err
+                    "{} output={} event reader stopped: evdev read failed: {}",
+                    NAME, id, err
                 );
                 return;
             }
         };
-        received_events += 1;
-        if !logged_first_event {
-            info!(
-                "{} output={} received first evdev event type={:?} code={} value={}",
-                NAME, id, event_type, event_code, event_value
-            );
-            logged_first_event = true;
-        }
-        debug!(
-            "{} output={} evdev event #{} type={:?} code={} value={}",
-            NAME, id, received_events, event_type, event_code, event_value
-        );
         if let Some(sample) = touch_state.handle_event(event_type, event_code, event_value) {
-            emitted_samples += 1;
-            if !logged_first_sample {
-                info!(
-                    "{} output={} emitted first touch sample action={:?} raw=({}, {})",
-                    NAME, id, sample.action, sample.x, sample.y
-                );
-                logged_first_sample = true;
-            }
-            debug!(
-                "{} output={} touch sample #{} action={:?} raw=({}, {})",
-                NAME, id, emitted_samples, sample.action, sample.x, sample.y
-            );
             let timestamp = timestamp_state.next();
             let pkt = match build_touch_packet(
                 channel,
@@ -555,16 +520,16 @@ fn run_device_blocking(
                 Ok(pkt) => pkt,
                 Err(err) => {
                     warn!(
-                        "{} output={} event reader stopped: failed to build touch packet after {} events/{} samples: {}",
-                        NAME, id, received_events, emitted_samples, err
+                        "{} output={} event reader stopped: failed to build touch packet: {}",
+                        NAME, id, err
                     );
                     return;
                 }
             };
             if let Err(err) = tx.blocking_send(pkt) {
                 warn!(
-                    "{} output={} event reader stopped: failed to send touch event after {} events/{} samples: {}",
-                    NAME, id, received_events, emitted_samples, err
+                    "{} output={} event reader stopped: failed to send touch event: {}",
+                    NAME, id, err
                 );
                 return;
             }

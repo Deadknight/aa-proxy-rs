@@ -250,40 +250,11 @@ On the **Milk-V Duo S** (Sophgo SG2000/SG2002) the hardware H.264 codec is not a
 
 The Raspberry Pi Zero W and Raspberry Pi 5 images do not include the codec driver.
 
-#### Direct Raspberry Pi HDMI output
+#### Direct DRM/KMS physical outputs
 
-For a Raspberry Pi running without a desktop, aa-proxy-rs can scan the decoded Android Auto
-video directly to a connected HDMI connector through the kernel DRM/KMS API. This reuses the
-existing display-injection H.264 decode pipeline; it does not add X11, Wayland or a second
-renderer. The feature is disabled by default and applies after the next Android Auto reconnect:
-
-```toml
-hdmi_output_enabled = true
-hdmi_output_device = "/dev/dri/card0"
-hdmi_output_display = "main" # main, cluster, aux, or an injected profile id
-hdmi_output_rotation = 0     # clockwise degrees: 0, 90, 180, or 270
-hdmi_output_scaling = true   # crop first, then scale to the HDMI mode
-hdmi_output_crop_enabled = false
-hdmi_output_crop_mode = "percent" # percent or pixel; same x/y/w/h semantics as map_album_art
-hdmi_output_crop_x = 0
-hdmi_output_crop_y = 0
-hdmi_output_crop_w = 0         # zero = full/remaining dimension
-hdmi_output_crop_h = 0         # zero = full/remaining dimension
-overlay_hw_accel = "auto"      # recommended on Pi boards with V4L2 H.264 decode
-```
-
-A connected DRM connector and a legacy KMS-capable kernel are required. If no connector is
-available, aa-proxy-rs logs the error and leaves the Android Auto stream unchanged. With crop
-enabled and all crop dimensions unset, protocol margins are removed and the remaining source is
-center-cropped to the rotated HDMI aspect ratio. Explicit crop values use decoded-frame
-percentages or pixels according to `hdmi_output_crop_mode`. When scaling is false, the rotated
-crop must exactly match the DRM mode; mismatches produce a black HDMI frame and a warning.
-HDMI output was not physically tested in this environment; a Raspberry Pi and HDMI display are
-required for hardware verification.
-
-For multiple physical outputs, add an `outputs` table to the same `inject-displays.toml` file.
-Each enabled entry selects one DRM connector explicitly and maps it to an injected display
-profile. Existing `hdmi_output_*` settings remain the fallback when `outputs` is empty:
+For a Raspberry Pi running without a desktop, aa-proxy-rs can scan decoded Android Auto
+video directly to one or more DRM/KMS connectors through the kernel API. Configure every
+physical output in `inject-displays.toml`; there is no separate single-output setting:
 
 ```toml
 [[outputs]]
@@ -308,16 +279,28 @@ touch_enabled = true
 touch_device = "/dev/input/event2"
 touch_width = 1280
 touch_height = 720
-touch_rotation = 0     # clockwise USB touch-coordinate rotation; independent of DRM rotation
+touch_rotation = 0     # clockwise touch-coordinate rotation; independent of DRM rotation
 ```
 
-`touch_enabled` reads the configured USB evdev device and sends AA `InputReport` touch events
+Each enabled entry selects one DRM connector and maps it to an injected display profile.
+The output editor in the Display Injection dashboard exposes all output, crop, and touch
+fields. `overlay_hw_accel = "auto"` remains the recommended codec setting on Pi boards
+with V4L2 H.264 decode.
+
+A connected DRM connector and a Linux DRM/KMS-capable kernel are required. If no connector
+is available, aa-proxy-rs logs the error and leaves the Android Auto stream unchanged.
+With crop enabled and all crop dimensions unset, protocol margins are removed and the
+remaining source is center-cropped to the rotated connector aspect ratio. Explicit crop
+values use decoded-frame percentages or pixels according to `crop_mode`. When scaling is
+false, the rotated crop must exactly match the DRM mode; mismatches produce a black frame
+and a warning. Physical output was not tested in this environment; a Raspberry Pi and
+display are required for hardware verification.
+
+`touch_enabled` reads the configured evdev device and sends AA `InputReport` touch events
 to the matched injected display input-source channel. The injected profile must have
-`input_source = true` and `input_touchscreen = true`; secondary input services advertise a
-secondary touchscreen with the matched `display_id`. Physical coordinates are clamped, then
-transformed by `touch_rotation` (default `0`), the selected output crop, and the DRM scanout
-`rotation` into source-video content coordinates. Output changes apply after the next Android Auto
-reconnect.
+`input_source = true` and `input_touchscreen = true`; coordinates are clamped and
+transformed by `touch_rotation`, the selected crop, and DRM `rotation`. Output changes
+apply after the next Android Auto reconnect.
 
 The Raspberry Pi Zero W and Raspberry Pi 5 images do not include the codec driver.
 

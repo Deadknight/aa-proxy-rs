@@ -16,7 +16,6 @@
   <body>
     <nav id="action-rail" class="action-rail" aria-label="Dashboard navigation">
       <button type="button" class="rail-btn page-tab is-active" id="page-nav-config" data-page="config" data-label="Configuration" aria-label="Configuration" aria-pressed="true">⚙️</button>
-      <button type="button" class="rail-btn page-tab" id="page-nav-hdmi" data-page="hdmi" data-label="HDMI Output" aria-label="HDMI Output" aria-pressed="false">📺</button>
       <button type="button" class="rail-btn page-tab" id="page-nav-overlay" data-page="overlay" data-label="Overlay Editor" aria-label="Overlay Editor" aria-pressed="false">🖥️</button>
       <button type="button" class="rail-btn page-tab" id="page-nav-wasm-store" data-page="wasm-store" data-label="WASM Store" aria-label="WASM Store" aria-pressed="false">🧩</button>
       <button type="button" class="rail-btn page-tab" id="page-nav-sdr-ui" data-page="sdr-ui" data-label="SDR UI Editor" aria-label="SDR UI Editor" aria-pressed="false">📐</button>
@@ -310,84 +309,6 @@
         </div>
       </section>
 
-      <section id="hdmi-page" class="dashboard-page tools-page hdmi-page" aria-label="HDMI Output" hidden>
-        <div class="tool-heading hdmi-heading">
-          <div>
-            <h2>📺 HDMI Output</h2>
-            <p>Send decoded Android Auto video to a DRM/KMS HDMI connector.</p>
-          </div>
-          <button type="button" id="hdmi-refresh" class="secondary">↻ Refresh</button>
-        </div>
-        <p id="hdmi-status" class="tool-status" role="status" aria-live="polite"></p>
-        <form id="hdmi-form" class="tool-panel hdmi-form" autocomplete="off">
-          <div class="tool-switch-row">
-            <label for="hdmi-enabled">Enable HDMI output
-              <small>Applies to the next Android Auto session; saving does not restart the service.</small>
-            </label>
-            <input id="hdmi-enabled" type="checkbox" />
-          </div>
-          <div class="tool-fields-2">
-            <label for="hdmi-device">DRM device
-              <input id="hdmi-device" type="text" inputmode="text" spellcheck="false" placeholder="/dev/dri/card0" />
-            </label>
-            <label for="hdmi-display">Display
-              <input id="hdmi-display" type="text" inputmode="text" spellcheck="false" placeholder="main" />
-            </label>
-            <label for="hdmi-rotation">Rotation
-              <select id="hdmi-rotation">
-                <option value="0">0°</option>
-                <option value="90">90°</option>
-                <option value="180">180°</option>
-                <option value="270">270°</option>
-              </select>
-            </label>
-            <label for="hdmi-scaling">Scaling
-              <select id="hdmi-scaling">
-                <option value="true">Scale to HDMI mode</option>
-                <option value="false">1:1 output</option>
-              </select>
-            </label>
-          </div>
-          <fieldset class="hdmi-crop">
-            <legend>Crop</legend>
-            <div class="tool-switch-row">
-              <label for="hdmi-crop-enabled">Enable crop
-                <small>With all values at zero, the output uses the protocol margins and center-crops to the HDMI aspect ratio.</small>
-              </label>
-              <input id="hdmi-crop-enabled" type="checkbox" />
-            </div>
-            <div class="tool-fields-2">
-              <label for="hdmi-crop-mode">Crop mode
-                <select id="hdmi-crop-mode">
-                  <option value="">Protocol/aspect default</option>
-                  <option value="percent">Percent</option>
-                  <option value="pixel">Pixels</option>
-                </select>
-              </label>
-              <span aria-hidden="true"></span>
-              <label for="hdmi-crop-x">Left / X
-                <input id="hdmi-crop-x" type="number" min="0" step="1" inputmode="numeric" />
-              </label>
-              <label for="hdmi-crop-y">Top / Y
-                <input id="hdmi-crop-y" type="number" min="0" step="1" inputmode="numeric" />
-              </label>
-              <label for="hdmi-crop-w">Width
-                <input id="hdmi-crop-w" type="number" min="0" step="1" inputmode="numeric" />
-              </label>
-              <label for="hdmi-crop-h">Height
-                <input id="hdmi-crop-h" type="number" min="0" step="1" inputmode="numeric" />
-              </label>
-            </div>
-          </fieldset>
-          <div class="tool-actions tool-footer-actions">
-            <button type="button" id="hdmi-save">Save HDMI settings</button>
-          </div>
-        </form>
-        <p class="tool-footnote hdmi-guidance">
-          Saved HDMI settings are used when the next Android Auto session starts. Reconnect Android Auto after changing them; if the HDMI output remains unchanged, use the existing service restart action manually. This page never restarts or reboots the device automatically.
-        </p>
-      </section>
-
       <section id="sdr-info-page" class="dashboard-page tools-page" aria-label="SDR Info" hidden>
         <div class="tool-heading sdr-info-heading">
           <div>
@@ -582,7 +503,7 @@
         <div class="tool-heading di-top-heading">
           <div>
             <h2>🖥️ Display Injection</h2>
-            <p>Configure injected Cluster and Auxiliary displays for Android Auto.</p>
+            <p>Configure injected displays and optional physical DRM/KMS outputs for Android Auto.</p>
           </div>
           <button type="button" id="di-refresh" class="secondary">↻ Refresh</button>
         </div>
@@ -597,7 +518,7 @@
             <span aria-hidden="true"></span>
           </label>
         </div>
-        <p class="di-rules">Rules: max 1 Cluster, 0+ Auxiliary displays, MAIN injection disabled. AUX always requires input source.</p>
+        <p class="di-rules">Rules: max 1 Cluster, 0+ Auxiliary displays, MAIN injection disabled. AUX always requires input source. Configure one or more physical DRM/KMS outputs below.</p>
         <div class="tool-panel di-section-panel">
           <div class="tool-panel-heading"><strong>Cluster Display</strong></div>
           <div id="di-cluster" class="di-cards"></div>
@@ -609,8 +530,73 @@
           </div>
           <div id="di-aux-list" class="di-cards"></div>
         </div>
+        <div class="tool-panel di-section-panel">
+          <div class="tool-panel-heading di-aux-heading">
+            <div><strong>Physical outputs</strong><small class="di-section-help">Optional DRM/KMS outputs. Multiple outputs can target the same or different injected displays.</small></div>
+            <button type="button" id="di-add-output">+ Add output</button>
+          </div>
+          <div id="di-output-list" class="di-cards"></div>
+        </div>
         <p class="tool-footnote" id="di-config-path"></p>
         <p class="tool-footnote">Profiles are saved through the existing Display Injection API. Restart or reconnect Android Auto to apply configuration changes.</p>
+
+        <div id="di-output-editor-overlay" class="di-modal-overlay" role="presentation" hidden>
+          <div class="di-editor" role="dialog" aria-modal="true" aria-labelledby="di-output-editor-heading" tabindex="-1">
+            <div class="di-editor-header">
+              <h3 id="di-output-editor-heading">Edit physical output</h3>
+              <button type="button" id="di-output-editor-x" class="secondary" aria-label="Close output editor">✕</button>
+            </div>
+            <form id="di-output-form" autocomplete="off" novalidate>
+              <label class="di-toggle-row">Enabled
+                <span class="di-switch"><input name="enabled" type="checkbox" /><span aria-hidden="true"></span></span>
+              </label>
+              <label>Output id <input type="text" name="id" maxlength="120" required /></label>
+              <div class="di-number-grid di-cols-2">
+                <label>DRM device <input type="text" name="device" placeholder="/dev/dri/card0" /></label>
+                <label>Connector <input type="text" name="connector" placeholder="HDMI-A-1" /></label>
+                <label>Display <input type="text" name="display" placeholder="main or aux-1" /></label>
+                <label>Rotation
+                  <select name="rotation"><option value="0">0°</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select>
+                </label>
+              </div>
+              <label class="di-toggle-row">Scaling
+                <span class="di-switch"><input name="scaling" type="checkbox" /><span aria-hidden="true"></span></span>
+              </label>
+              <fieldset class="di-insets"><legend>Crop</legend>
+                <label class="di-toggle-row">Enable crop
+                  <span class="di-switch"><input name="crop_enabled" type="checkbox" /><span aria-hidden="true"></span></span>
+                </label>
+                <div class="di-number-grid di-cols-2">
+                  <label>Mode
+                    <select name="crop_mode"><option value="percent">Percent</option><option value="pixel">Pixel</option></select>
+                  </label>
+                  <label>X <input type="number" name="crop_x" min="0" step="1" /></label>
+                  <label>Y <input type="number" name="crop_y" min="0" step="1" /></label>
+                  <label>Width <input type="number" name="crop_w" min="0" step="1" /></label>
+                  <label>Height <input type="number" name="crop_h" min="0" step="1" /></label>
+                </div>
+              </fieldset>
+              <fieldset class="di-insets"><legend>Touch input</legend>
+                <label class="di-toggle-row">Enable touch
+                  <span class="di-switch"><input name="touch_enabled" type="checkbox" /><span aria-hidden="true"></span></span>
+                </label>
+                <label>Touch device <input type="text" name="touch_device" placeholder="/dev/input/event0" /></label>
+                <div class="di-number-grid di-cols-2">
+                  <label>Touch width <input type="number" name="touch_width" min="0" step="1" /></label>
+                  <label>Touch height <input type="number" name="touch_height" min="0" step="1" /></label>
+                  <label>Touch rotation
+                    <select name="touch_rotation"><option value="0">0°</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select>
+                  </label>
+                </div>
+              </fieldset>
+              <p class="di-editor-error" id="di-output-editor-error" role="alert" hidden></p>
+              <div class="di-editor-footer">
+                <button type="button" class="secondary" id="di-output-editor-cancel">Cancel</button>
+                <button type="submit" id="di-output-editor-save">Save</button>
+              </div>
+            </form>
+          </div>
+        </div>
 
         <div id="di-editor-overlay" class="di-modal-overlay" role="presentation" hidden>
           <div class="di-editor" role="dialog" aria-modal="true" aria-labelledby="di-editor-heading" tabindex="-1">
