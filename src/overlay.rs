@@ -1754,6 +1754,8 @@ pub fn register_drm_outputs_from_sdr(
             ui_profile: crate::drm_output::UiProfile::parse(&profile.ui_profile)
                 .unwrap_or(crate::drm_output::UiProfile::Off),
             ui_only: profile.ui_only,
+            ui_debug_overlay: profile.ui_debug_overlay,
+            touch_rotation: profile.touch_rotation,
         });
         outputs.push(ActiveOutput {
             profile,

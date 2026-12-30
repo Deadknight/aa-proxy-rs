@@ -1,3 +1,7 @@
 .git
 /target
 /output
+**/target
+**/output
+.DS_Store
+**/.DS_Store

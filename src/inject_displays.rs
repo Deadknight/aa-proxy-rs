@@ -230,6 +230,8 @@ pub struct DrmOutputProfile {
     pub ui_profile: String,
     /// Render the Slint UI directly to this output without an Android Auto video channel.
     pub ui_only: bool,
+    /// Draw touch/debug diagnostics on a standalone local UI output.
+    pub ui_debug_overlay: bool,
 }
 
 impl Default for DrmOutputProfile {
@@ -253,6 +255,7 @@ impl Default for DrmOutputProfile {
             touch_rotation: 0,
             ui_profile: String::new(),
             ui_only: false,
+            ui_debug_overlay: false,
         }
     }
 }
@@ -797,6 +800,7 @@ mod tests {
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].connector, "DSI-1");
         assert_eq!((outputs[0].rotation, outputs[0].touch_rotation), (0, 0));
+        assert!(!outputs[0].ui_debug_overlay);
         assert!(outputs[0].scaling);
         assert_eq!(outputs[0].crop((0, 0)), None);
 

@@ -18,6 +18,9 @@ use std::rc::Rc;
 
 slint::include_modules!();
 
+/// Logical dimensions of the vehicle-status card before its physical 270° rotation.
+pub const VEHICLE_STATUS_SIZE: (u32, u32) = (420, 132);
+
 /// Vehicle values shown by the minimal [`VehicleStatus`] Slint component.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VehicleStatusData {
@@ -61,12 +64,53 @@ pub enum UiPointerAction {
     Up,
 }
 
+#[derive(Debug, Default)]
+struct ClickState {
+    down: bool,
+    count: i32,
+}
+
+impl ClickState {
+    fn completed_click(&mut self, action: UiPointerAction) -> Option<i32> {
+        match action {
+            UiPointerAction::Down => {
+                self.down = true;
+                None
+            }
+            UiPointerAction::Up if self.down => {
+                self.down = false;
+                self.count = self.count.saturating_add(1);
+                Some(self.count)
+            }
+            UiPointerAction::Up => None,
+            UiPointerAction::Move => None,
+        }
+    }
+}
+
 /// One pointer event in Slint logical (window) coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiPointerEvent {
     pub x: f32,
     pub y: f32,
     pub action: UiPointerAction,
+    pub raw_x: i32,
+    pub raw_y: i32,
+    pub display_x: u32,
+    pub display_y: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiDebugInfo {
+    pub raw_x: i32,
+    pub raw_y: i32,
+    pub display_x: u32,
+    pub display_y: u32,
+    pub ui_x: f32,
+    pub ui_y: f32,
+    pub touch_rotation: u16,
+    pub output_rotation: u16,
+    pub has_pointer: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,7 +200,11 @@ pub struct SlintOverlay {
     window: Rc<MinimalSoftwareWindow>,
     width: u32,
     height: u32,
+    logical_width: u32,
+    logical_height: u32,
+    logical_pixels: Vec<PremultipliedRgbaColor>,
     frame: RenderedOverlay,
+    click_state: RefCell<ClickState>,
 }
 
 impl SlintOverlay {
@@ -176,7 +224,11 @@ impl SlintOverlay {
         let window = LAST_WINDOW
             .with(|slot| slot.borrow_mut().take())
             .ok_or(UiError::WindowAdapterUnavailable)?;
-        window.set_size(PhysicalSize::new(width, height));
+        let (logical_width, logical_height) = VEHICLE_STATUS_SIZE;
+        let logical_pixel_count = (logical_width as usize)
+            .checked_mul(logical_height as usize)
+            .ok_or(UiError::InvalidSize)?;
+        window.set_size(PhysicalSize::new(logical_width, logical_height));
         ui.show()
             .map_err(|err| UiError::Component(err.to_string()))?;
 
@@ -185,11 +237,15 @@ impl SlintOverlay {
             window,
             width,
             height,
+            logical_width,
+            logical_height,
+            logical_pixels: vec![PremultipliedRgbaColor::default(); logical_pixel_count],
             frame: RenderedOverlay {
                 width,
                 height,
                 pixels: vec![PremultipliedRgbaColor::default(); pixel_count],
             },
+            click_state: RefCell::new(ClickState::default()),
         })
     }
 
@@ -212,9 +268,43 @@ impl SlintOverlay {
         }
     }
 
-    /// Dispatches a pointer event in the logical coordinates of this overlay (origin top-left),
-    /// so Slint can hit-test and update its interactive items.
+    /// Updates the optional on-screen debug diagnostics. Formatting happens once per rendered
+    /// frame, not on the touchscreen reader thread.
+    pub fn set_debug_overlay(&self, info: Option<UiDebugInfo>) {
+        let Some(info) = info else {
+            self.ui.set_debug_overlay(false);
+            return;
+        };
+        self.ui.set_debug_overlay(true);
+        let (ui_x, ui_y) = self.physical_to_logical(info.ui_x, info.ui_y);
+        self.ui.set_debug_x(ui_x);
+        self.ui.set_debug_y(ui_y);
+        self.ui.set_debug_text(if info.has_pointer {
+            format!(
+                "raw=({}, {}) display=({}, {}) ui=({:.0}, {:.0}) touch_rot={} output_rot={}",
+                info.raw_x,
+                info.raw_y,
+                info.display_x,
+                info.display_y,
+                info.ui_x,
+                info.ui_y,
+                info.touch_rotation,
+                info.output_rotation
+            )
+            .into()
+        } else {
+            format!(
+                "raw=(-, -) display=(-, -) ui=(-, -) touch_rot={} output_rot={}",
+                info.touch_rotation, info.output_rotation
+            )
+            .into()
+        });
+    }
+
+    /// Dispatches a pointer event in physical rotated-overlay coordinates (origin top-left).
+    /// The 270° physical rotation is inverted before Slint hit-testing.
     pub fn dispatch_pointer(&self, x: f32, y: f32, action: UiPointerAction) -> Result<(), UiError> {
+        let (x, y) = self.physical_to_logical(x, y);
         let position = LogicalPosition::new(x, y);
         let event = match action {
             UiPointerAction::Down => WindowEvent::PointerPressed {
@@ -229,20 +319,44 @@ impl SlintOverlay {
         };
         self.window
             .try_dispatch_event(event)
-            .map_err(|err| UiError::Platform(err.to_string()))
+            .map_err(|err| UiError::Platform(err.to_string()))?;
+        if let Some(count) = self.click_state.borrow_mut().completed_click(action) {
+            self.ui.set_click_count(count);
+        }
+        Ok(())
     }
 
-    /// Renders the current UI state offscreen into the reusable pixel buffer and returns it.
-    /// The buffer holds premultiplied RGBA pixels, transparent where the card is not drawn.
+    fn physical_to_logical(&self, x: f32, y: f32) -> (f32, f32) {
+        physical_to_logical(x, y, self.logical_width)
+    }
+
+    /// Renders the logical Slint card into a reusable physical 270°-rotated buffer.
     pub fn render(&mut self) -> &RenderedOverlay {
-        let stride = self.width as usize;
-        let pixels = &mut self.frame.pixels;
+        let logical_stride = self.logical_width as usize;
+        let logical_pixels = &mut self.logical_pixels;
         self.window.request_redraw();
         self.window.draw_if_needed(|renderer| {
-            renderer.render(pixels.as_mut_slice(), stride);
+            renderer.render(logical_pixels.as_mut_slice(), logical_stride);
         });
+
+        let physical_width = self.width as usize;
+        let physical_height = self.height as usize;
+        for logical_y in 0..self.logical_height as usize {
+            for logical_x in 0..self.logical_width as usize {
+                let physical_x = logical_y;
+                let physical_y = self.logical_width as usize - 1 - logical_x;
+                if physical_x < physical_width && physical_y < physical_height {
+                    self.frame.pixels[physical_y * physical_width + physical_x] =
+                        self.logical_pixels[logical_y * logical_stride + logical_x];
+                }
+            }
+        }
         &self.frame
     }
+}
+
+fn physical_to_logical(x: f32, y: f32, logical_width: u32) -> (f32, f32) {
+    (logical_width as f32 - 1.0 - y, x)
 }
 
 /// Entry point for the future UI layer. For now it wraps a single offscreen [`SlintOverlay`];
@@ -260,6 +374,10 @@ impl UiEngine {
 
     pub fn update_vehicle_status(&self, status: &VehicleStatusData) {
         self.overlay.set_vehicle_status(status);
+    }
+
+    pub fn set_debug_overlay(&self, info: Option<UiDebugInfo>) {
+        self.overlay.set_debug_overlay(info);
     }
 
     pub fn render(&mut self) -> &RenderedOverlay {
@@ -281,7 +399,7 @@ mod tests {
 
     #[test]
     fn renders_transparent_overlay_offscreen() {
-        let mut engine = UiEngine::new(320, 140).expect("create offscreen Slint overlay");
+        let mut engine = UiEngine::new(132, 420).expect("create offscreen Slint overlay");
         engine.update_vehicle_status(&VehicleStatusData {
             speed_kph: Some(42.4),
             rpm: Some(1850.0),
@@ -291,9 +409,9 @@ mod tests {
         });
 
         let frame = engine.render();
-        assert_eq!(frame.width, 320);
-        assert_eq!(frame.height, 140);
-        assert_eq!(frame.pixels.len(), 320 * 140);
+        assert_eq!(frame.width, 132);
+        assert_eq!(frame.height, 420);
+        assert_eq!(frame.pixels.len(), 132 * 420);
         assert_eq!(
             frame.pixels[0].alpha, 0,
             "corner outside the card is transparent"
@@ -302,7 +420,24 @@ mod tests {
             frame.pixels.iter().any(|pixel| pixel.alpha > 0),
             "the card should draw visible pixels"
         );
-        assert_eq!(frame.rgba_premultiplied_bytes().len(), 320 * 140 * 4);
+        assert_eq!(frame.rgba_premultiplied_bytes().len(), 132 * 420 * 4);
+    }
+
+    #[test]
+    fn physical_rotation_maps_hitbox_corners_back_to_logical_card() {
+        assert_eq!(physical_to_logical(0.0, 0.0, 420), (419.0, 0.0));
+        assert_eq!(physical_to_logical(131.0, 419.0, 420), (0.0, 131.0));
+    }
+
+    #[test]
+    fn click_state_counts_completed_gestures_once() {
+        let mut state = ClickState::default();
+        assert_eq!(state.completed_click(UiPointerAction::Down), None);
+        assert_eq!(state.completed_click(UiPointerAction::Move), None);
+        assert_eq!(state.completed_click(UiPointerAction::Up), Some(1));
+        assert_eq!(state.completed_click(UiPointerAction::Up), None);
+        assert_eq!(state.completed_click(UiPointerAction::Down), None);
+        assert_eq!(state.completed_click(UiPointerAction::Up), Some(2));
     }
 
     #[test]
@@ -313,7 +448,7 @@ mod tests {
 
     #[test]
     fn dispatches_pointer_events_to_the_ui() {
-        let mut engine = UiEngine::new(420, 132).expect("create offscreen Slint overlay");
+        let mut engine = UiEngine::new(132, 420).expect("create offscreen Slint overlay");
         engine
             .overlay()
             .dispatch_pointer(50.0, 50.0, UiPointerAction::Down)
@@ -327,6 +462,6 @@ mod tests {
             .dispatch_pointer(60.0, 55.0, UiPointerAction::Up)
             .expect("pointer release");
         let frame = engine.render();
-        assert_eq!(frame.pixels.len(), 420 * 132);
+        assert_eq!(frame.pixels.len(), 132 * 420);
     }
 }

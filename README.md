@@ -316,6 +316,7 @@ crop_w = 0               # 0 = up to the edge of the frame
 crop_h = 0
 ui_profile = ""          # optional Slint UI overlay, "vehicle_status" (HDMI outputs only)
 ui_only = false          # render the UI without requiring an Android Auto video channel
+ui_debug_overlay = false # show local touch coordinates/rotations on standalone UI
                          # requires a binary built with the slint-ui feature (see below)
 
 [[outputs]]
@@ -352,8 +353,9 @@ taken into account. Only one finger is supported. Android Auto decides what a to
 on an auxiliary display, for example, ignores map gestures.
 
 On an HDMI output with `ui_profile = "vehicle_status"` and a binary built with the `slint-ui` feature,
-the Slint vehicle status UI is alpha-composited over the video in the top-left 420×132 pixels after
-crop, rotation and scaling. Touches on that rectangle are routed to the Slint UI locally and are not
+the Slint vehicle status UI is alpha-composited over the video in the physical left-bottom 132×420
+pixels after crop, rotation and scaling; the vehicle-status card itself is rotated 270 degrees.
+Touches on that rectangle are routed to the Slint UI locally and are not
 sent to Android Auto; touches outside it (and all touches on outputs without a UI profile) work as
 before. `touch_enabled` and `touch_device` are needed for local touch. Changing the UI profile applies
 after the next Android Auto reconnect; other outputs, the head unit video and the H.264 text overlay
@@ -716,10 +718,12 @@ touch_rotation = 0
 The profile is decided when an Android Auto session starts: reconnect to apply a change. Set
 `ui_only = true` to render the Slint UI directly to the selected HDMI connector without binding
 the output to `main`, `cluster`, `aux` or an injected Android Auto display; set `display = ""` in
-that mode. A non-HDMI connector configured explicitly is rejected; if the connector is auto-selected
+that mode. `ui_debug_overlay = true` adds a visible border/crosshair and the last raw touchscreen,
+display, and Slint coordinates plus effective touch/output rotations; it is only active for
+standalone UI output. A non-HDMI connector configured explicitly is rejected; if the connector is auto-selected
 and is not HDMI (or the binary was built without `slint-ui`), the UI is disabled with a warning and
-video output keeps working. The overlay is drawn in the top-left 420×132 pixels of the output. With
-`touch_enabled` and `touch_device`, touches inside that rectangle are routed through the same output
+video output keeps working. The rotated overlay is drawn in the physical left-bottom 132×420 pixels of
+the output. With `touch_enabled` and `touch_device`, touches inside that rectangle are routed through the same output
 rotation/crop mapping to Slint's pointer input and consumed locally (never sent to the phone). In
 standalone mode there is no Android Auto channel, so touches outside the UI are ignored; with a video
 channel they still go to Android Auto as before. A touchscreen on an output whose display has no

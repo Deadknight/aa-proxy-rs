@@ -236,11 +236,10 @@ fn connector_type_is_hdmi(connector_type: u32) -> bool {
     matches!(connector_type, 11 | 12)
 }
 
-/// Size of the Slint overlay buffer in pixels. It is placed in the top-left corner of the DRM
-/// output.
-pub const UI_OVERLAY_SIZE: (usize, usize) = (420, 132);
+/// Size of the Slint overlay buffer in physical pixels after the vehicle-status card rotates 270°.
+pub const UI_OVERLAY_SIZE: (usize, usize) = (132, 420);
 
-/// Fits the UI overlay to the available DRM surface without changing its layout coordinates.
+/// Fits the rotated UI overlay to the available DRM surface.
 pub fn overlay_size_for_output(output_width: usize, output_height: usize) -> (usize, usize) {
     (
         UI_OVERLAY_SIZE.0.min(output_width),
@@ -248,9 +247,66 @@ pub fn overlay_size_for_output(output_width: usize, output_height: usize) -> (us
     )
 }
 
-/// Returns true if a point in DRM screen coordinates is inside the overlay rectangle.
-pub fn overlay_contains(overlay_size: (usize, usize), x: f32, y: f32) -> bool {
-    x >= 0.0 && y >= 0.0 && x < overlay_size.0 as f32 && y < overlay_size.1 as f32
+/// Physical rectangle and scanout origin for the rotated vehicle-status UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UiOverlayGeometry {
+    pub physical: Rect,
+    pub scanout_origin: (usize, usize),
+}
+
+/// Derives the single UI rectangle from the observed physical left-bottom anchor.
+pub(crate) fn overlay_geometry_for_output(
+    output_size: (usize, usize),
+    transform: OutputTransform,
+) -> UiOverlayGeometry {
+    let (width, height) = overlay_size_for_output(output_size.0, output_size.1);
+    let physical = Rect {
+        left: 0,
+        top: output_size.1.saturating_sub(height),
+        width,
+        height,
+    };
+    let right = output_size.0.saturating_sub(width);
+    let bottom = output_size.1.saturating_sub(height);
+    let scanout_origin = match transform.rotation() {
+        90 => (0, bottom),
+        180 | 270 => (right, bottom),
+        _ => (right, 0),
+    };
+    UiOverlayGeometry {
+        physical,
+        scanout_origin,
+    }
+}
+
+/// Returns true if a point in displayed-panel coordinates is inside the shared physical UI rectangle.
+pub(crate) fn overlay_contains_for_output(
+    output_size: (usize, usize),
+    transform: OutputTransform,
+    x: f32,
+    y: f32,
+) -> bool {
+    let physical = overlay_geometry_for_output(output_size, transform).physical;
+    x >= physical.left as f32
+        && y >= physical.top as f32
+        && x < (physical.left + physical.width) as f32
+        && y < (physical.top + physical.height) as f32
+}
+
+/// Returns true if a point in the panel framebuffer (the touch mapping space) is inside
+/// the scanout rectangle used to render the physical UI rectangle.
+pub(crate) fn overlay_contains_in_scanout(
+    output_size: (usize, usize),
+    transform: OutputTransform,
+    x: f32,
+    y: f32,
+) -> bool {
+    let geometry = overlay_geometry_for_output(output_size, transform);
+    let (left, top) = geometry.scanout_origin;
+    x >= left as f32
+        && y >= top as f32
+        && x < (left + geometry.physical.width) as f32
+        && y < (top + geometry.physical.height) as f32
 }
 
 /// One premultiplied RGBA pixel read from a rendered overlay.
@@ -429,6 +485,95 @@ impl Crop {
     }
 }
 
+/// Shared clockwise output transform. It maps video coordinates into the DRM panel orientation
+/// used by both frame rendering and local UI hit-testing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OutputTransform {
+    rotation: u16,
+}
+
+impl OutputTransform {
+    pub(crate) fn new(rotation: u16) -> Self {
+        Self {
+            rotation: match rotation {
+                90 | 180 | 270 => rotation,
+                _ => 0,
+            },
+        }
+    }
+
+    pub(crate) fn rotation(self) -> u16 {
+        self.rotation
+    }
+
+    /// Maps normalized video coordinates into normalized panel coordinates.
+    pub(crate) fn video_to_panel(self, x: f32, y: f32) -> (f32, f32) {
+        match self.rotation {
+            90 => (1.0 - y, x),
+            180 => (1.0 - x, 1.0 - y),
+            270 => (y, 1.0 - x),
+            _ => (x, y),
+        }
+    }
+
+    /// Maps normalized panel coordinates back into normalized video coordinates.
+    pub(crate) fn panel_to_video(self, x: f32, y: f32) -> (f32, f32) {
+        match self.rotation {
+            90 => (y, 1.0 - x),
+            180 => (1.0 - x, 1.0 - y),
+            270 => (1.0 - y, x),
+            _ => (x, y),
+        }
+    }
+
+    pub(crate) fn rotated_size(self, crop: Rect) -> (usize, usize) {
+        if matches!(self.rotation, 90 | 270) {
+            (crop.height, crop.width)
+        } else {
+            (crop.width, crop.height)
+        }
+    }
+
+    /// Maps a panel pixel to the cropped source frame, preserving the existing integer sampling.
+    pub(crate) fn panel_to_source(
+        self,
+        panel: (usize, usize),
+        panel_size: (usize, usize),
+        crop: Rect,
+    ) -> (usize, usize) {
+        let (rotated_width, rotated_height) = self.rotated_size(crop);
+        let panel_width = panel_size.0.max(1);
+        let panel_height = panel_size.1.max(1);
+        let rotated = (
+            panel.0.saturating_mul(rotated_width) / panel_width,
+            panel.1.saturating_mul(rotated_height) / panel_height,
+        );
+        self.rotated_to_source(rotated, crop)
+    }
+
+    /// Maps a pixel in the rotated crop back into the decoded source frame.
+    pub(crate) fn rotated_to_source(self, rotated: (usize, usize), crop: Rect) -> (usize, usize) {
+        let (rotated_width, rotated_height) = self.rotated_size(crop);
+        let x = rotated.0.min(rotated_width.saturating_sub(1));
+        let y = rotated.1.min(rotated_height.saturating_sub(1));
+        match self.rotation {
+            90 => (
+                crop.left + y,
+                crop.top + crop.height.saturating_sub(1).saturating_sub(x),
+            ),
+            180 => (
+                crop.left + crop.width.saturating_sub(1).saturating_sub(x),
+                crop.top + crop.height.saturating_sub(1).saturating_sub(y),
+            ),
+            270 => (
+                crop.left + crop.width.saturating_sub(1).saturating_sub(y),
+                crop.top + x,
+            ),
+            _ => (crop.left + x, crop.top + y),
+        }
+    }
+}
+
 /// Limits the logging of failed page flips: a persistent error repeats with
 /// every video frame.
 #[derive(Debug, Default)]
@@ -459,6 +604,9 @@ struct DrmDevice {
     id: String,
     ui_profile: UiProfile,
     ui_only: bool,
+    ui_debug_overlay: bool,
+    transform: OutputTransform,
+    touch_rotation: u16,
     front: ScanoutBuffer,
     back: ScanoutBuffer,
     previous_crtc: SavedCrtc,
@@ -789,6 +937,9 @@ impl DrmDevice {
             id: config.id.clone(),
             ui_profile,
             ui_only: config.ui_only,
+            ui_debug_overlay: config.ui_only && config.ui_debug_overlay,
+            transform: OutputTransform::new(rotation),
+            touch_rotation: config.touch_rotation,
             front,
             back,
             previous_crtc,
@@ -814,27 +965,14 @@ impl DrmDevice {
         }
         let y_stride = src_w;
         let uv_stride = src_w / 2;
-        let Rect {
-            left: crop_left,
-            top: crop_top,
-            width: crop_w,
-            height: crop_h,
-        } = source_rect(
+        let crop = source_rect(
             self.crop.as_ref(),
             (src_w, src_h),
             (self.width, self.height),
             self.rotation,
         );
-        let rotated_width = if matches!(self.rotation, 90 | 270) {
-            crop_h
-        } else {
-            crop_w
-        };
-        let rotated_height = if matches!(self.rotation, 90 | 270) {
-            crop_w
-        } else {
-            crop_h
-        };
+        let transform = self.transform;
+        let (rotated_width, rotated_height) = transform.rotated_size(crop);
         let (
             unscaled_source_x,
             unscaled_target_x,
@@ -843,7 +981,6 @@ impl DrmDevice {
             unscaled_target_y,
             unscaled_copy_height,
         ) = unscaled_copy_window(rotated_width, rotated_height, self.width, self.height);
-        let rotation = self.rotation;
         let scaling = self.scaling;
         let width = self.width;
         let height = self.height;
@@ -880,24 +1017,7 @@ impl DrmDevice {
                 let dst_row = y * pitch;
                 for x in 0..width {
                     let coords = if scaling {
-                        Some(match rotation {
-                            90 => (
-                                crop_left + y * crop_w / height,
-                                crop_top + crop_h - 1 - x * crop_h / width,
-                            ),
-                            180 => (
-                                crop_left + crop_w - 1 - x * crop_w / width,
-                                crop_top + crop_h - 1 - y * crop_h / height,
-                            ),
-                            270 => (
-                                crop_left + crop_w - 1 - y * crop_w / height,
-                                crop_top + x * crop_h / width,
-                            ),
-                            _ => (
-                                crop_left + x * crop_w / width,
-                                crop_top + y * crop_h / height,
-                            ),
-                        })
+                        Some(transform.panel_to_source((x, y), (width, height), crop))
                     } else if x < unscaled_target_x
                         || x >= unscaled_target_x + unscaled_copy_width
                         || y < unscaled_target_y
@@ -907,15 +1027,7 @@ impl DrmDevice {
                     } else {
                         let rotated_x = x - unscaled_target_x + unscaled_source_x;
                         let rotated_y = y - unscaled_target_y + unscaled_source_y;
-                        Some(match rotation {
-                            90 => (crop_left + rotated_y, crop_top + crop_h - 1 - rotated_x),
-                            180 => (
-                                crop_left + crop_w - 1 - rotated_x,
-                                crop_top + crop_h - 1 - rotated_y,
-                            ),
-                            270 => (crop_left + crop_w - 1 - rotated_y, crop_top + rotated_x),
-                            _ => (crop_left + rotated_x, crop_top + rotated_y),
-                        })
+                        Some(transform.rotated_to_source((rotated_x, rotated_y), crop))
                     };
                     let off = dst_row + x * 4;
                     let pixel = if let Some((sx, sy)) = coords {
@@ -935,7 +1047,16 @@ impl DrmDevice {
             }
             #[cfg(feature = "slint-ui")]
             if ui_enabled {
-                render_and_composite_ui(&ui_id, dst, width, height, pitch);
+                render_and_composite_ui(
+                    &ui_id,
+                    dst,
+                    width,
+                    height,
+                    pitch,
+                    self.transform,
+                    self.touch_rotation,
+                    self.ui_debug_overlay,
+                );
             }
             target.fb_id
         };
@@ -1034,7 +1155,16 @@ impl DrmDevice {
                 }
             }
             let id = self.id.clone();
-            render_and_composite_ui(&id, dst, self.width, self.height, self.pitch);
+            render_and_composite_ui(
+                &id,
+                dst,
+                self.width,
+                self.height,
+                self.pitch,
+                self.transform,
+                self.touch_rotation,
+                self.ui_debug_overlay,
+            );
             target.fb_id
         };
         self.flip_buffer(target_fb_id);
@@ -1185,6 +1315,7 @@ struct QueuedUiPointer {
 struct UiOverlayState {
     generation: u64,
     engine: Result<crate::ui_engine::UiEngine, crate::ui_engine::UiError>,
+    last_pointer: Option<crate::ui_engine::UiPointerEvent>,
 }
 
 #[cfg(feature = "slint-ui")]
@@ -1243,15 +1374,28 @@ pub fn ui_enabled_for(id: &str) -> bool {
 pub fn queue_ui_pointer(id: &str, event: crate::ui_engine::UiPointerEvent) {
     let generation = UI_GENERATION.load(Ordering::Acquire);
     if let Ok(mut input) = UI_INPUT.lock() {
-        input
-            .entry(id.to_string())
-            .or_default()
-            .push_back(QueuedUiPointer { generation, event });
+        let queued = QueuedUiPointer { generation, event };
+        if let Some(events) = input.get_mut(id) {
+            events.push_back(queued);
+        } else {
+            let mut events = VecDeque::new();
+            events.push_back(queued);
+            input.insert(id.to_string(), events);
+        }
     }
 }
 
 #[cfg(feature = "slint-ui")]
-fn render_and_composite_ui(id: &str, dst: &mut [u8], width: usize, height: usize, pitch: usize) {
+fn render_and_composite_ui(
+    id: &str,
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+    transform: OutputTransform,
+    touch_rotation: u16,
+    debug_overlay: bool,
+) {
     let generation = UI_GENERATION.load(Ordering::Acquire);
     let events: Vec<crate::ui_engine::UiPointerEvent> = UI_INPUT
         .lock()
@@ -1284,8 +1428,13 @@ fn render_and_composite_ui(id: &str, dst: &mut [u8], width: usize, height: usize
                     NAME, id, err
                 );
             }
-            UiOverlayState { generation, engine }
+            UiOverlayState {
+                generation,
+                engine,
+                last_pointer: None,
+            }
         });
+        state.last_pointer = events.last().copied().or(state.last_pointer);
         let Ok(engine) = &mut state.engine else {
             return;
         };
@@ -1300,14 +1449,45 @@ fn render_and_composite_ui(id: &str, dst: &mut [u8], width: usize, height: usize
                 );
             }
         }
+        if debug_overlay {
+            let debug = state
+                .last_pointer
+                .map(|event| crate::ui_engine::UiDebugInfo {
+                    raw_x: event.raw_x,
+                    raw_y: event.raw_y,
+                    display_x: event.display_x,
+                    display_y: event.display_y,
+                    ui_x: event.x,
+                    ui_y: event.y,
+                    touch_rotation,
+                    output_rotation: transform.rotation(),
+                    has_pointer: true,
+                });
+            engine.set_debug_overlay(Some(debug.unwrap_or(crate::ui_engine::UiDebugInfo {
+                raw_x: 0,
+                raw_y: 0,
+                display_x: 0,
+                display_y: 0,
+                ui_x: 0.0,
+                ui_y: 0.0,
+                touch_rotation,
+                output_rotation: transform.rotation(),
+                has_pointer: false,
+            })));
+        }
         let frame = engine.render();
         let source_size = (frame.width as usize, frame.height as usize);
         let pixels = &frame.pixels;
+        let geometry = overlay_geometry_for_output((width, height), transform);
+        debug_assert_eq!(
+            source_size,
+            (geometry.physical.width, geometry.physical.height)
+        );
         composite_premultiplied_overlay(
             dst,
             pitch,
             (width, height),
-            (0, 0),
+            geometry.scanout_origin,
             source_size,
             |x, y| {
                 let pixel = pixels[y * source_size.0 + x];
@@ -1340,6 +1520,10 @@ pub struct OutputConfig {
     pub ui_profile: UiProfile,
     /// Render the UI without requiring a video channel.
     pub ui_only: bool,
+    /// Draw touch/debug diagnostics on a standalone local UI output.
+    pub ui_debug_overlay: bool,
+    /// Touchscreen rotation used for local UI diagnostics.
+    pub touch_rotation: u16,
 }
 
 /// Replaces the active outputs. Returns the screen size of each one, `None` if it does not work.
@@ -1601,6 +1785,55 @@ mod tests {
     }
 
     #[test]
+    fn output_transform_round_trips_all_rotations() {
+        let points = [(0.0, 0.0), (0.2, 0.7), (1.0, 1.0)];
+        for rotation in [0, 90, 180, 270] {
+            let transform = OutputTransform::new(rotation);
+            for (x, y) in points {
+                let panel = transform.video_to_panel(x, y);
+                let video = transform.panel_to_video(panel.0, panel.1);
+                assert!(
+                    (video.0 - x).abs() < 0.001 && (video.1 - y).abs() < 0.001,
+                    "rotation {rotation}: ({x}, {y}) -> {panel:?} -> {video:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn output_transform_preserves_rotated_source_corners() {
+        let crop = rect(100, 200, 640, 360);
+        for rotation in [0, 90, 180, 270] {
+            let transform = OutputTransform::new(rotation);
+            let (rotated_width, rotated_height) = transform.rotated_size(crop);
+            assert_eq!(
+                transform.rotated_to_source((0, 0), crop),
+                match rotation {
+                    90 => (100, 559),
+                    180 => (739, 559),
+                    270 => (739, 200),
+                    _ => (100, 200),
+                }
+            );
+            assert_eq!(
+                transform.rotated_to_source(
+                    (
+                        rotated_width.saturating_sub(1),
+                        rotated_height.saturating_sub(1)
+                    ),
+                    crop
+                ),
+                match rotation {
+                    90 => (739, 200),
+                    180 => (100, 200),
+                    270 => (100, 559),
+                    _ => (739, 559),
+                }
+            );
+        }
+    }
+
+    #[test]
     fn full_frame_without_crop() {
         assert_eq!(
             source_rect(None, (1920, 1080), (400, 1280), 270),
@@ -1644,13 +1877,32 @@ mod tests {
     }
 
     #[test]
-    fn overlay_rectangle_is_at_the_top_left() {
-        let size = UI_OVERLAY_SIZE;
-        assert!(overlay_contains(size, 0.0, 0.0));
-        assert!(overlay_contains(size, 419.9, 131.9));
-        assert!(!overlay_contains(size, 420.0, 0.0));
-        assert!(!overlay_contains(size, 0.0, 132.0));
-        assert!(!overlay_contains(size, -1.0, 0.0));
+    fn overlay_rectangle_is_at_the_left_bottom() {
+        let output = (400, 1280);
+        let size = overlay_size_for_output(output.0, output.1);
+        assert_eq!(size, UI_OVERLAY_SIZE);
+        let geometry = overlay_geometry_for_output(output, OutputTransform::new(270));
+        let rendered_rect = geometry.physical;
+        let touch_hitbox_rect =
+            overlay_geometry_for_output(output, OutputTransform::new(270)).physical;
+        assert_eq!(rendered_rect, rect(0, 860, 132, 420));
+        assert_eq!(rendered_rect, touch_hitbox_rect);
+        assert_eq!(geometry.scanout_origin, (268, 860));
+        let transform = OutputTransform::new(270);
+        assert!(overlay_contains_for_output(output, transform, 0.0, 860.0));
+        assert!(overlay_contains_for_output(
+            output, transform, 131.9, 1279.9
+        ));
+        assert!(!overlay_contains_for_output(
+            output, transform, 132.0, 860.0
+        ));
+        assert!(!overlay_contains_for_output(output, transform, 0.0, 859.9));
+        assert!(!overlay_contains_for_output(output, transform, 399.9, 0.0));
+        assert!(overlay_contains_in_scanout(output, transform, 268.0, 860.0));
+        assert!(overlay_contains_in_scanout(
+            output, transform, 399.9, 1279.9
+        ));
+        assert!(!overlay_contains_in_scanout(output, transform, 0.0, 860.0));
     }
 
     #[test]

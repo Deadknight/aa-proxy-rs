@@ -23,7 +23,7 @@
     output: {id:'',enabled:true,device:'/dev/dri/card0',connector:'',display:'main',
       rotation:0,scaling:true,crop_enabled:false,crop_mode:'percent',
       crop_x:0,crop_y:0,crop_w:0,crop_h:0,touch_enabled:false,touch_device:'',touch_rotation:0,
-      ui_profile:''}
+      ui_profile:'',ui_only:false,ui_debug_overlay:false}
   };
   let state = {enabled:true,displays:[],outputs:[],file:'',requires_reconnect:true,display_id_mode:'auto_max_plus_one'};
   let media = [];
@@ -243,6 +243,7 @@
     outputField('touch_rotation').value=String(p.touch_rotation);
     outputField('ui_profile').value=p.ui_profile||'';
     outputField('ui_only').checked=!!p.ui_only;
+    outputField('ui_debug_overlay').checked=!!p.ui_debug_overlay;
     $('di-output-editor-heading').textContent=p.id?'Edit physical output':'Add physical output';
     $('di-output-editor-save').disabled=false;
     showModal('di-output-editor-overlay');outputField('id').focus();
@@ -265,6 +266,7 @@
     p.touch_rotation=Number(outputField('touch_rotation').value);
     p.ui_profile=outputField('ui_profile').value;
     p.ui_only=outputField('ui_only').checked;
+    p.ui_debug_overlay=outputField('ui_debug_overlay').checked;
     return p;
   }
   async function submitOutputEditor(ev){

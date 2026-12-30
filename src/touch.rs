@@ -1,7 +1,7 @@
 //! Sends the touches of a touchscreen connected to this device to the injected display shown on
 //! the screen behind it (see `drm_output`).
 
-use crate::drm_output::{source_rect, unscaled_copy_window};
+use crate::drm_output::{source_rect, unscaled_copy_window, OutputTransform};
 use crate::mitm::protos::{touch_event, InputMessageId, InputReport, PointerAction, TouchEvent};
 use crate::mitm::{Packet, ENCRYPTED, FRAME_TYPE_FIRST, FRAME_TYPE_LAST};
 use crate::overlay::ActiveOutput;
@@ -67,8 +67,8 @@ impl Axis {
 struct TouchTransform {
     /// Clockwise, in degrees.
     rotation: u16,
-    /// Clockwise rotation of the output, which turns the video orientation into screen orientation.
-    output_rotation: u16,
+    /// Shared output transform from video orientation into panel orientation.
+    output_transform: OutputTransform,
     screen_size: (usize, usize),
     x: Axis,
     y: Axis,
@@ -87,10 +87,7 @@ impl TouchTransform {
             rotation @ (90 | 180 | 270) => rotation,
             _ => 0,
         };
-        let output_rotation = match profile.rotation {
-            rotation @ (90 | 180 | 270) => rotation,
-            _ => 0,
-        };
+        let output_transform = OutputTransform::new(profile.rotation);
         let (screen_w, screen_h) = match profile.rotation {
             90 | 270 => (output.screen_size.1, output.screen_size.0),
             _ => output.screen_size,
@@ -114,7 +111,7 @@ impl TouchTransform {
         };
         Self {
             rotation,
-            output_rotation,
+            output_transform,
             screen_size: output.screen_size,
             x: axis(
                 shown.left,
@@ -150,24 +147,20 @@ impl TouchTransform {
         (self.x.map(x), self.y.map(y))
     }
 
-    /// Maps a touchscreen position from 0 to 1 to the DRM output pixel in screen orientation
-    /// (origin top-left), i.e. the space in which the Slint overlay is composited.
-    fn map_to_screen(&self, x: f32, y: f32) -> (f32, f32) {
+    /// Maps a touchscreen position from 0 to 1 into panel framebuffer coordinates, using the
+    /// shared output transform. The caller must use the overlay scanout origin in this space;
+    /// `overlay_geometry_for_output().physical` is in displayed-panel coordinates.
+    fn map_to_panel(&self, x: f32, y: f32) -> (f32, f32) {
         let (video_x, video_y) = match self.rotation {
             90 => (1.0 - y, x),
             180 => (1.0 - x, 1.0 - y),
             270 => (y, 1.0 - x),
             _ => (x, y),
         };
-        let (screen_x, screen_y) = match self.output_rotation {
-            90 => (1.0 - video_y, video_x),
-            180 => (1.0 - video_x, 1.0 - video_y),
-            270 => (video_y, 1.0 - video_x),
-            _ => (video_x, video_y),
-        };
+        let (panel_x, panel_y) = self.output_transform.video_to_panel(video_x, video_y);
         let (width, height) = self.screen_size;
-        let x = screen_x.clamp(0.0, 1.0) * width.saturating_sub(1) as f32;
-        let y = screen_y.clamp(0.0, 1.0) * height.saturating_sub(1) as f32;
+        let x = panel_x.clamp(0.0, 1.0) * width.saturating_sub(1) as f32;
+        let y = panel_y.clamp(0.0, 1.0) * height.saturating_sub(1) as f32;
         (x, y)
     }
 }
@@ -450,16 +443,14 @@ fn run_device(
         let normalized_x = normalize(sample.x, range_x);
         let normalized_y = normalize(sample.y, range_y);
         let position = transform.map(normalized_x, normalized_y);
-        let ui_position = local_ui.then(|| transform.map_to_screen(normalized_x, normalized_y));
+        let ui_position = local_ui.then(|| transform.map_to_panel(normalized_x, normalized_y));
         let send_to_ui = match ui_position {
             Some((x, y)) => {
                 routing.route(
                     sample.action,
-                    crate::drm_output::overlay_contains(
-                        crate::drm_output::overlay_size_for_output(
-                            transform.screen_size.0,
-                            transform.screen_size.1,
-                        ),
+                    crate::drm_output::overlay_contains_in_scanout(
+                        transform.screen_size,
+                        transform.output_transform,
                         x,
                         y,
                     ),
@@ -479,9 +470,21 @@ fn run_device(
                     PointerAction::ACTION_MOVED => crate::ui_engine::UiPointerAction::Move,
                     _ => crate::ui_engine::UiPointerAction::Up,
                 };
+                let geometry = crate::drm_output::overlay_geometry_for_output(
+                    transform.screen_size,
+                    transform.output_transform,
+                );
                 crate::drm_output::queue_ui_pointer(
                     output_id,
-                    crate::ui_engine::UiPointerEvent { x, y, action },
+                    crate::ui_engine::UiPointerEvent {
+                        x: x - geometry.scanout_origin.0 as f32,
+                        y: y - geometry.scanout_origin.1 as f32,
+                        action,
+                        raw_x: sample.x,
+                        raw_y: sample.y,
+                        display_x: position.0,
+                        display_y: position.1,
+                    },
                 );
             }
             continue;
@@ -684,7 +687,7 @@ mod tests {
             };
             let transform = TouchTransform::new(&output(profile, screen_size));
             for (x, y) in [(0.0, 0.0), (0.25, 0.75), (1.0, 1.0)] {
-                let (screen_x, screen_y) = transform.map_to_screen(x, y);
+                let (screen_x, screen_y) = transform.map_to_panel(x, y);
                 assert!(
                     (screen_x - x * 1279.0).abs() < 0.01 && (screen_y - y * 799.0).abs() < 0.01,
                     "rotation {rotation}: ({x}, {y}) mapped to ({screen_x}, {screen_y})"
@@ -708,11 +711,11 @@ mod tests {
             ..DrmOutputProfile::default()
         };
         let transform = TouchTransform::new(&output(profile, (400, 1280)));
-        let (x, y) = transform.map_to_screen(0.0, 0.0);
+        let (x, y) = transform.map_to_panel(0.0, 0.0);
         assert!((x - 0.0).abs() < 0.01 && (y - 0.0).abs() < 0.01);
-        let (x, y) = transform.map_to_screen(1.0, 0.0);
+        let (x, y) = transform.map_to_panel(1.0, 0.0);
         assert!((x - 399.0).abs() < 0.01 && (y - 0.0).abs() < 0.01);
-        let (x, y) = transform.map_to_screen(0.0, 1.0);
+        let (x, y) = transform.map_to_panel(0.0, 1.0);
         assert!((x - 0.0).abs() < 0.01 && (y - 1279.0).abs() < 0.01);
     }
 
@@ -720,37 +723,89 @@ mod tests {
     fn local_ui_mapping_matches_rendered_screen_for_rotated_output() {
         let profile = DrmOutputProfile {
             rotation: 270,
-            touch_rotation: 90,
+            touch_rotation: 0,
             ..DrmOutputProfile::default()
         };
         let transform = TouchTransform::new(&output(profile, (400, 1280)));
 
-        let top_left = transform.map_to_screen(0.0, 0.0);
-        assert!((top_left.0 - 0.0).abs() < 0.01 && (top_left.1 - 0.0).abs() < 0.01);
-        let bottom_right = transform.map_to_screen(1.0, 1.0);
-        assert!((bottom_right.0 - 399.0).abs() < 0.01 && (bottom_right.1 - 1279.0).abs() < 0.01);
+        let top_left = transform.map_to_panel(0.0, 0.0);
+        assert!((top_left.0 - 0.0).abs() < 0.01 && (top_left.1 - 1279.0).abs() < 0.01);
+        let bottom_right = transform.map_to_panel(1.0, 1.0);
+        assert!((bottom_right.0 - 399.0).abs() < 0.01 && (bottom_right.1 - 0.0).abs() < 0.01);
 
-        let card_point = transform.map_to_screen(0.1, 0.05);
-        assert!(crate::drm_output::overlay_contains(
-            crate::drm_output::UI_OVERLAY_SIZE,
+        let card_point = transform.map_to_panel(0.05, 0.9);
+        assert!(crate::drm_output::overlay_contains_in_scanout(
+            (400, 1280),
+            transform.output_transform,
             card_point.0,
             card_point.1
         ));
     }
 
     #[test]
+    fn physical_overlay_corners_follow_touch_path_into_scanout_hitbox() {
+        let profile = DrmOutputProfile {
+            rotation: 270,
+            touch_rotation: 0,
+            ..DrmOutputProfile::default()
+        };
+        let output_size = (400, 1280);
+        let transform = TouchTransform::new(&output(profile, output_size));
+        let geometry =
+            crate::drm_output::overlay_geometry_for_output(output_size, transform.output_transform);
+        let scanout = geometry.scanout_origin;
+        let scanout_size = (geometry.physical.width, geometry.physical.height);
+        let raw_corners = [
+            (0.0, geometry.physical.top as f32 / 1279.0),
+            (
+                (geometry.physical.width - 1) as f32 / 399.0,
+                geometry.physical.top as f32 / 1279.0,
+            ),
+            (0.0, 1.0),
+            ((geometry.physical.width - 1) as f32 / 399.0, 1.0),
+        ];
+        let expected_scanout_corners = [
+            (scanout.0 as f32, (scanout.1 + scanout_size.1 - 1) as f32),
+            (
+                (scanout.0 + scanout_size.0 - 1) as f32,
+                (scanout.1 + scanout_size.1 - 1) as f32,
+            ),
+            (scanout.0 as f32, scanout.1 as f32),
+            ((scanout.0 + scanout_size.0 - 1) as f32, scanout.1 as f32),
+        ];
+        for ((raw_x, raw_y), (expected_x, expected_y)) in
+            raw_corners.into_iter().zip(expected_scanout_corners)
+        {
+            let panel = transform.map_to_panel(raw_x, raw_y);
+            assert!(
+                crate::drm_output::overlay_contains_in_scanout(
+                    output_size,
+                    transform.output_transform,
+                    panel.0,
+                    panel.1,
+                ),
+                "raw ({raw_x}, {raw_y}) mapped outside scanout hitbox: {panel:?}"
+            );
+            assert!((panel.0 - expected_x).abs() < 1.0);
+            assert!((panel.1 - expected_y).abs() < 1.0);
+        }
+    }
+
+    #[test]
     fn starts_on_screen_coordinates_hit_the_overlay_region() {
         let profile = DrmOutputProfile::default();
         let transform = TouchTransform::new(&output(profile, (1280, 720)));
-        let inside = transform.map_to_screen(0.1, 0.05);
-        assert!(crate::drm_output::overlay_contains(
-            crate::drm_output::UI_OVERLAY_SIZE,
+        let inside = transform.map_to_panel(0.9, 0.05);
+        assert!(crate::drm_output::overlay_contains_in_scanout(
+            (1280, 720),
+            transform.output_transform,
             inside.0,
             inside.1
         ));
-        let outside = transform.map_to_screen(0.5, 0.5);
-        assert!(!crate::drm_output::overlay_contains(
-            crate::drm_output::UI_OVERLAY_SIZE,
+        let outside = transform.map_to_panel(0.5, 0.5);
+        assert!(!crate::drm_output::overlay_contains_in_scanout(
+            (1280, 720),
+            transform.output_transform,
             outside.0,
             outside.1
         ));

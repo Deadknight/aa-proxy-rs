@@ -10,7 +10,11 @@ export component VehicleStatus inherits Window {
     in property <string> gear-text: "Gear --";
     in property <string> status-text: "Vehicle status";
     in property <bool> parking-brake: false;
-    in-out property <int> click-count: 0;
+    in property <int> click-count: 0;
+    in property <bool> debug-overlay: false;
+    in property <string> debug-text: "";
+    in property <float> debug-x: 0;
+    in property <float> debug-y: 0;
 
     Rectangle {
         x: 12px;
@@ -112,9 +116,42 @@ export component VehicleStatus inherits Window {
         TouchArea {
             width: parent.width;
             height: parent.height;
-            clicked => {
-                root.click-count += 1;
-            }
+        }
+
+        Rectangle {
+            visible: root.debug-overlay;
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            background: transparent;
+            border-width: 2px;
+            border-color: #ff8c00;
+        }
+
+        Rectangle {
+            visible: root.debug-overlay;
+            x: root.debug-x * 1px - 8px;
+            y: root.debug-y * 1px - 8px;
+            width: 16px;
+            height: 16px;
+            background: transparent;
+            border-width: 2px;
+            border-color: #ff8c00;
+        }
+
+        Text {
+            visible: root.debug-overlay;
+            x: 4px;
+            y: 2px;
+            width: parent.width - 8px;
+            height: 18px;
+            text: root.debug-text;
+            color: #ff8c00;
+            font-size: 10px;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            overflow: elide;
         }
     }
 }

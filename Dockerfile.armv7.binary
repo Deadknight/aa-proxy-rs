@@ -90,3 +90,5 @@ FROM scratch AS export
 COPY --from=builder /out/aa-proxy-rs /aa-proxy-rs
 
 # DOCKER_BUILDKIT=1 docker build -f Dockerfile.armv7.binary --target export --output type=local,dest=./output --build-arg BUILD_PROFILE=release .
+# BuildKit registry/git caches are reusable but externally bounded; prune stale cache without
+# touching source or images: docker buildx prune --filter until=168h --max-used-space 10gb --force
