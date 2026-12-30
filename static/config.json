@@ -484,7 +484,7 @@
           "values": {
             "inject_displays_file": {
               "typ": "string",
-              "description": "TOML file used to store injected display service profiles and optional outputs to the screens of this device (`outputs`, see README). Supports multiple main/cluster/auxiliary media sink entries. An HDMI output can set `ui_profile = \"vehicle_status\"` to composite the optional Slint UI (build with the `slint-ui` feature). Display IDs are assigned automatically from the current SDR. Default: `/data/aa-proxy-rs/inject-displays.toml`. Supersedes the legacy `inject_display_types` / `inject_cluster_*` / `inject_aux_*` fields below (kept for backward compatibility but ignored at runtime)."
+              "description": "TOML file used to store injected display service profiles and optional outputs to the screens of this device (`outputs`, see README). Supports multiple main/cluster/auxiliary media sink entries. An HDMI output can enable `ui_wasm_state` with a `ui_wasm_guest` component to composite the generic WASM Slint UI (build with the `slint-ui-wasm-state` feature); missing guests disable the overlay. Display IDs are assigned automatically from the current SDR. Default: `/data/aa-proxy-rs/inject-displays.toml`. Supersedes the legacy `inject_display_types` / `inject_cluster_*` / `inject_aux_*` fields below (kept for backward compatibility but ignored at runtime)."
             }
           }
         },

@@ -314,10 +314,11 @@ crop_x = 0
 crop_y = 0
 crop_w = 0               # 0 = up to the edge of the frame
 crop_h = 0
-ui_profile = ""          # optional Slint UI overlay, "vehicle_status" (HDMI outputs only)
-ui_only = false          # render the UI without requiring an Android Auto video channel
-ui_debug_overlay = false # show local touch coordinates/rotations on the Slint UI
-                         # requires a binary built with the slint-ui feature (see below)
+ui_only = false          # render the WASM UI without requiring an Android Auto video channel
+ui_debug_overlay = false # show local touch coordinates/rotations on the WASM UI
+ui_wasm_state = false    # optional WASM UI guest; missing guest disables the overlay
+ui_wasm_guest = ""       # path to a wasm32-wasip2 component when ui_wasm_state=true
+                         # requires --features slint-ui-wasm-state (see below)
 
 [[outputs]]
 id = "dsi-1"
@@ -352,13 +353,25 @@ because some touchscreens rotate their coordinates themselves. The crop and scal
 taken into account. Only one finger is supported. Android Auto decides what a touch does: Google Maps
 on an auxiliary display, for example, ignores map gestures.
 
-On an HDMI output with `ui_profile = "vehicle_status"` and a binary built with the `slint-ui` feature,
-the Slint UI is rendered into a full-output transparent surface after crop, rotation and scaling.
-The vehicle-status card is one anchored child (currently the physical right-top example) rotated 270
-degrees; future profiles can place multiple independent children such as left-bottom and right-top
-panels without changing the full-surface transform. Only interactive child regions consume touches;
-transparent background and other regions pass through to Android Auto as before. `touch_enabled` and
-`touch_device` are needed for local touch. Changing the UI profile applies after the next Android Auto reconnect; other outputs, the head unit video and the H.264 text overlay are not changed.
+On an HDMI output with `ui_wasm_state = true`, a valid `ui_wasm_guest` path, and a binary built
+with `--features slint-ui-wasm-state`, the guest-owned Slint layout is rendered into a full-output
+transparent surface after crop, rotation and scaling. The layout uses a root `Window` plus
+Slint-native `HorizontalBox`/`VerticalBox`, preferred sizes and stretch spacers; it does not use a
+physical anchor or a fixed device-specific surface. If the guest is missing, traps, or has not
+submitted a layout, the overlay is disabled and no native UI is substituted. Only interactive guest
+elements consume touches; transparent/noninteractive regions pass through to Android Auto as before.
+`touch_enabled` and `touch_device` are needed for local touch. Other outputs, the head unit video and
+the H.264 text overlay are not changed.
+
+The optional WASM UI bridge is enabled per output with `ui_wasm_state = true`, a `ui_wasm_guest`
+path, and a binary built with `--features slint-ui-wasm-state`. Build the guest component from the sibling prototype directory
+`../slint-wasm-test`; the production host reuses the shared `wit/ui-state/world.wit` contract.
+WASM owns the layout tree, UI state, and click/event logic. Each guest receives the runtime output
+list, selects an available output dynamically, and is rebound by the host when outputs change; the
+host validates availability and composes guest z-order. Native Rust remains responsible for
+Slint/DRM/KMS scanout, transforms, touch hit-testing dispatch, and transparent pass-through.
+The overlay remains absent when the guest is missing, traps, or submits an invalid model.
+See [WASM UI layout architecture](docs/wasm-ui-layout.md).
 
 #### Tuning the V4L2 hardware encoder
 The defaults are the safest choice for car head units. If the picture gets blurry in motion (e.g. a scrolling map), you can experiment with these keys:
@@ -693,12 +706,11 @@ aa-proxy-rs has two TLS backends for MITM mode. rustls is always built. OpenSSL 
 
 ### Optional Slint UI overlay (`slint-ui`, off by default)
 
-The `slint-ui` cargo feature is an opt-in Slint-based UI for the direct HDMI outputs. It compiles
-`ui/vehicle_status.slint` and renders it offscreen with Slint's software renderer into a transparent,
+The `slint-ui` cargo feature is an opt-in generic Slint host for direct HDMI outputs. It compiles
+`ui/wasm_host.slint` and renders guest-owned layouts offscreen with Slint's software renderer into a transparent,
 premultiplied RGBA buffer; `crate::drm_output` alpha-composites that buffer over the HDMI output
-video after crop/rotation/scaling and before scanout. Android Auto video, the H.264 text overlay,
-other outputs and the default build are unchanged unless the feature is enabled **and** an output
-selects a profile.
+video after crop/rotation/scaling and before scanout. Android Auto video, the H.264 text overlay, other outputs and the default build are unchanged unless
+the feature is enabled **and** an output enables `ui_wasm_state`.
 
 Enable it per output in `inject-displays.toml` (or on the Display Injection page):
 
@@ -708,20 +720,20 @@ id = "hdmi-1"
 enabled = true
 connector = "HDMI-A-1"
 display = "main"
-ui_profile = "vehicle_status"   # empty/omitted = off; HDMI outputs only
+ui_wasm_state = true            # generic WASM UI; missing guest disables the overlay
+ui_wasm_guest = "/data/ui.wasm" # wasm32-wasip2 component
 touch_enabled = true             # optional: local touch input for the UI
 touch_device = "/dev/input/event2"
 touch_rotation = 0
 ```
 
-The profile is decided when an Android Auto session starts: reconnect to apply a change. Set
+The WASM UI is initialized when an Android Auto session starts: reconnect to apply a change. Set
 `ui_only = true` to render the Slint UI directly to the selected HDMI connector without binding
 the output to `main`, `cluster`, `aux` or an injected Android Auto display; set `display = ""` in
 that mode. `ui_debug_overlay = true` adds a visible border/crosshair and the last raw touchscreen,
 display, and Slint coordinates plus effective touch/output rotations on any local Slint UI output;
-`ui_only` only controls whether Android Auto video is suppressed. The UI surface follows the output
-dimensions; the current vehicle-status profile's right-top card size is an example, not a generic
-geometry constant. With `touch_enabled` and `touch_device`, only touches inside an interactive child
+`ui_only` only controls whether Android Auto video is suppressed. The UI surface follows the output dimensions and the guest layout; there is no native vehicle-status geometry. With `touch_enabled` and `touch_device`, only touches inside an
+interactive child
 region are routed through the same output rotation/crop mapping to Slint's pointer input and consumed
 locally (never sent to the phone). Transparent surface pixels and touches outside child regions pass
 through to Android Auto. In standalone mode there is no Android Auto channel, so touches outside the
@@ -742,22 +754,20 @@ DOCKER_BUILDKIT=1 docker build -f Dockerfile.armv7.binary --target export --outp
 # riscv64: --features wasm-scripting,openssl-backend,slint-ui
 ```
 
-The `ui_engine` module is still usable directly from Rust on the same thread (Slint components are
-not `Send`): `UiEngine::new(420, 132)` + `update_vehicle_status()` + `render()` returns premultiplied
-RGBA pixels. Without `--features slint-ui` none of the Slint crates are compiled and the module does
-not exist.
+The `ui_engine` module is usable directly from Rust on the same thread (Slint components are not
+`Send`) through `WasmUiEngine`; it renders only a layout submitted by a loaded guest. Without
+`--features slint-ui` none of the Slint crates are compiled and the module does not exist.
 
-#### Prototype-only WASM UI-state harness (`tools/slint-wasm-test`)
+#### Prototype-only WASM UI-state harness (`../slint-wasm-test`)
 
-The isolated prototype in `tools/slint-wasm-test/` demonstrates a `wasm32-wasip2` UI-state
-script emitting deterministic speed, rpm, temperature, gear, parking-brake and status
-updates over a narrow WIT interface, with the native test host applying them through a
-small adapter to the existing `ui/vehicle_status.slint` component (reusing
-`src/ui_engine.rs` verbatim). It is **test-only**: the guest is not a production WASM hook,
-the main `aa-proxy-rs` Cargo package/default build does not depend on it, and no WASM
-runtime or bridge is wired into the production UI, DRM, touch, or lifecycle paths. Build
-and run it with `rustup target add wasm32-wasip2` followed by
-`tools/slint-wasm-test/run.sh`; see `tools/slint-wasm-test/README.md` for details.
+The isolated prototype in `../slint-wasm-test/` demonstrates a `wasm32-wasip2` guest
+emitting deterministic state and a Slint-native layout node over the shared WIT interface.
+It receives the runtime output list and requests the first available output; the native test
+host still owns rendering and reuses `src/ui_engine.rs` verbatim. The workspace is **test-only**
+for building the guest artifact and exercising the protocol; production integration is gated by
+`slint-ui-wasm-state`, while native DRM/KMS, touch transforms, hit-testing, and pass-through stay
+in the main host. Build and run it with `rustup target add wasm32-wasip2` followed by
+`../slint-wasm-test/run.sh`; see `../slint-wasm-test/README.md` for details.
 
 ## Stand-alone Usage
 

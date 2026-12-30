@@ -1751,10 +1751,10 @@ pub fn register_drm_outputs_from_sdr(
             rotation: profile.rotation,
             scaling: profile.scaling,
             crop: profile.crop(margins),
-            ui_profile: crate::drm_output::UiProfile::parse(&profile.ui_profile)
-                .unwrap_or(crate::drm_output::UiProfile::Off),
             ui_only: profile.ui_only,
             ui_debug_overlay: profile.ui_debug_overlay,
+            ui_wasm_state: profile.ui_wasm_state,
+            ui_wasm_guest: profile.ui_wasm_guest.clone(),
             touch_rotation: profile.touch_rotation,
         });
         outputs.push(ActiveOutput {
@@ -1772,7 +1772,11 @@ pub fn register_drm_outputs_from_sdr(
         .filter_map(|(output, screen_size)| {
             let screen_size = screen_size?;
             Some(ActiveOutput {
-                video_size: output.profile.ui_only.then_some(screen_size).unwrap_or(output.video_size),
+                video_size: output
+                    .profile
+                    .ui_only
+                    .then_some(screen_size)
+                    .unwrap_or(output.video_size),
                 screen_size,
                 ..output
             })

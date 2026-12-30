@@ -1,0 +1,63 @@
+package aa-proxy:slint-wasm-test;
+
+// Slint-native element names and layout semantics. A guest describes the tree;
+// the host resolves preferred sizes and stretch against the current output.
+interface ui-state {
+    enum layout-element {
+        window,
+        horizontal-box,
+        vertical-box,
+        rectangle,
+        text,
+        stretch,
+    }
+
+    record layout-node {
+        id: string,
+        parent: option<string>,
+        order: u32,
+        element: layout-element,
+        preferred-width: option<f32>,
+        preferred-height: option<f32>,
+        horizontal-stretch: f32,
+        vertical-stretch: f32,
+        interactive: bool,
+        z-index: s32,
+        text: option<string>,
+    }
+
+    record runtime-output {
+        id: string,
+        width: u32,
+        height: u32,
+        available: bool,
+    }
+
+    // The host validates the returned output list and rebinding; a guest never
+    // gets direct DRM/KMS access.
+    runtime-outputs: func() -> list<runtime-output>;
+    select-output: func(output-id: string) -> bool;
+
+    variant state-update {
+        set-speed(option<f32>),
+        set-rpm(option<f32>),
+        set-temperature(option<f32>),
+        set-gear(option<s32>),
+        set-parking-brake(bool),
+        set-status-text(option<string>),
+        set-layout-node(layout-node),
+        clear-layout,
+        reset,
+    }
+
+    apply-update: func(update: state-update);
+}
+
+world ui-script {
+    import ui-state;
+
+    export on-create: func();
+    export on-tick: func(tick: u32);
+    export on-pointer: func(x: f32, y: f32, action: u8);
+    export on-destroy: func();
+}

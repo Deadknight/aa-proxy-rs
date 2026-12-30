@@ -69,16 +69,17 @@ fn main() {
     build_slint_ui();
 }
 
-/// Compiles the optional Slint UI spike (`ui/vehicle_status.slint`) for the software renderer.
+/// Compiles the optional generic Slint WASM host for the software renderer.
 /// Only built when the `slint-ui` feature is enabled, so the default build does not need
 /// `slint-build` or any Slint dependencies.
 #[cfg(feature = "slint-ui")]
 fn build_slint_ui() {
-    println!("cargo:rerun-if-changed=ui/vehicle_status.slint");
+    println!("cargo:rerun-if-changed=ui/wasm_host.slint");
+    println!("cargo:rerun-if-changed=wit/ui-state/world.wit");
     let config = slint_build::CompilerConfiguration::new()
         .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer);
-    slint_build::compile_with_config("ui/vehicle_status.slint", config)
-        .expect("failed to compile ui/vehicle_status.slint");
+    slint_build::compile_with_config("ui/wasm_host.slint", config)
+        .expect("failed to compile generic Slint WASM host");
 }
 
 /// Builds the C layer for the Sophgo SG2000/SG2002 hardware codec (`cvi` feature) and links the

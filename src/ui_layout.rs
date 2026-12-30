@@ -1,0 +1,425 @@
+//! Slint-native layout model shared by WASM guests and the native host.
+//!
+//! The guest supplies an element tree (`Window`, `HorizontalBox`, `VerticalBox`,
+//! `Rectangle`, `Text`, and `Stretch`). The host resolves preferred sizes and
+//! stretch factors against the current output, then uses the resulting boxes for
+//! composition and hit testing. No physical anchor or device-specific size is
+//! part of this model.
+
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutElement {
+    Window,
+    HorizontalBox,
+    VerticalBox,
+    Rectangle,
+    Text,
+    Stretch,
+}
+
+impl LayoutElement {
+    pub fn is_container(self) -> bool {
+        matches!(self, Self::Window | Self::HorizontalBox | Self::VerticalBox)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutNode {
+    pub id: String,
+    pub parent: Option<String>,
+    pub order: u32,
+    pub element: LayoutElement,
+    pub preferred_width: Option<f32>,
+    pub preferred_height: Option<f32>,
+    pub horizontal_stretch: f32,
+    pub vertical_stretch: f32,
+    pub interactive: bool,
+    pub z_index: i32,
+    pub text: Option<String>,
+}
+
+impl LayoutNode {
+    pub fn window(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            parent: None,
+            order: 0,
+            element: LayoutElement::Window,
+            preferred_width: None,
+            preferred_height: None,
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: false,
+            z_index: 0,
+            text: None,
+        }
+    }
+
+    pub fn stretch(id: impl Into<String>, parent: impl Into<String>, order: u32) -> Self {
+        Self {
+            id: id.into(),
+            parent: Some(parent.into()),
+            order,
+            element: LayoutElement::Stretch,
+            preferred_width: Some(0.0),
+            preferred_height: Some(0.0),
+            horizontal_stretch: 1.0,
+            vertical_stretch: 1.0,
+            interactive: false,
+            z_index: 0,
+            text: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LayoutRect {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl LayoutRect {
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.left && y >= self.top && x < self.left + self.width && y < self.top + self.height
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutPlacement {
+    pub id: String,
+    pub element: LayoutElement,
+    pub rect: LayoutRect,
+    pub interactive: bool,
+    pub z_index: i32,
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutSnapshot {
+    pub root: LayoutRect,
+    pub placements: Vec<LayoutPlacement>,
+}
+
+impl LayoutSnapshot {
+    /// Returns the topmost interactive element. `None` means transparent
+    /// pass-through to the underlying Android Auto surface.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<&str> {
+        self.placements
+            .iter()
+            .filter(|placement| placement.interactive && placement.rect.contains(x, y))
+            .max_by_key(|placement| placement.z_index)
+            .map(|placement| placement.id.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutTree {
+    nodes: Vec<LayoutNode>,
+}
+
+impl LayoutTree {
+    pub fn new(nodes: Vec<LayoutNode>) -> Result<Self, String> {
+        let mut ids = HashSet::with_capacity(nodes.len());
+        let mut roots = 0;
+        for node in &nodes {
+            if node.id.trim().is_empty() || !ids.insert(node.id.clone()) {
+                return Err(format!("layout node id must be unique: {:?}", node.id));
+            }
+            if node.element == LayoutElement::Window && node.parent.is_none() {
+                roots += 1;
+            }
+            if !node.horizontal_stretch.is_finite()
+                || !node.vertical_stretch.is_finite()
+                || node.horizontal_stretch < 0.0
+                || node.vertical_stretch < 0.0
+            {
+                return Err(format!("invalid stretch factor for {}", node.id));
+            }
+            if node
+                .preferred_width
+                .is_some_and(|value| !value.is_finite() || value < 0.0)
+                || node
+                    .preferred_height
+                    .is_some_and(|value| !value.is_finite() || value < 0.0)
+            {
+                return Err(format!("invalid preferred size for {}", node.id));
+            }
+        }
+        if roots != 1 {
+            return Err("layout tree must have exactly one root Window".into());
+        }
+        for node in &nodes {
+            if let Some(parent) = &node.parent {
+                let Some(parent_node) = nodes.iter().find(|candidate| &candidate.id == parent)
+                else {
+                    return Err(format!(
+                        "layout node {} references missing parent {parent}",
+                        node.id
+                    ));
+                };
+                if !parent_node.element.is_container() {
+                    return Err(format!(
+                        "layout node {} has non-container parent {parent}",
+                        node.id
+                    ));
+                }
+            }
+        }
+        let tree = Self { nodes };
+        tree.validate_acyclic()?;
+        Ok(tree)
+    }
+
+    pub fn nodes(&self) -> &[LayoutNode] {
+        &self.nodes
+    }
+
+    pub fn root(&self) -> &LayoutNode {
+        self.nodes
+            .iter()
+            .find(|node| node.element == LayoutElement::Window && node.parent.is_none())
+            .expect("LayoutTree validates one root")
+    }
+
+    fn validate_acyclic(&self) -> Result<(), String> {
+        let by_id: HashMap<&str, &LayoutNode> = self
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node))
+            .collect();
+        for node in &self.nodes {
+            let mut seen = HashSet::new();
+            let mut current = node;
+            while let Some(parent) = &current.parent {
+                if !seen.insert(parent.as_str()) {
+                    return Err(format!("layout tree contains a cycle at {}", node.id));
+                }
+                current = by_id[parent.as_str()];
+            }
+        }
+        Ok(())
+    }
+
+    pub fn layout(&self, output_size: (usize, usize)) -> LayoutSnapshot {
+        let mut children: HashMap<&str, Vec<&LayoutNode>> = HashMap::new();
+        for node in &self.nodes {
+            if let Some(parent) = &node.parent {
+                children.entry(parent.as_str()).or_default().push(node);
+            }
+        }
+        for entries in children.values_mut() {
+            entries.sort_by_key(|node| (node.order, node.id.as_str()));
+        }
+        let root = LayoutRect {
+            left: 0.0,
+            top: 0.0,
+            width: output_size.0 as f32,
+            height: output_size.1 as f32,
+        };
+        let mut placements = Vec::with_capacity(self.nodes.len());
+        self.layout_node(self.root(), root, &children, &mut placements);
+        LayoutSnapshot { root, placements }
+    }
+
+    fn layout_node<'a>(
+        &'a self,
+        node: &'a LayoutNode,
+        rect: LayoutRect,
+        children: &HashMap<&str, Vec<&'a LayoutNode>>,
+        placements: &mut Vec<LayoutPlacement>,
+    ) {
+        placements.push(LayoutPlacement {
+            id: node.id.clone(),
+            element: node.element,
+            rect,
+            interactive: node.interactive,
+            z_index: node.z_index,
+            text: node.text.clone(),
+        });
+        let Some(child_nodes) = children.get(node.id.as_str()) else {
+            return;
+        };
+        match node.element {
+            LayoutElement::HorizontalBox => {
+                self.layout_horizontal(child_nodes, rect, children, placements)
+            }
+            LayoutElement::VerticalBox => {
+                self.layout_vertical(child_nodes, rect, children, placements)
+            }
+            LayoutElement::Window => self.layout_vertical(child_nodes, rect, children, placements),
+            LayoutElement::Rectangle | LayoutElement::Text | LayoutElement::Stretch => {}
+        }
+    }
+
+    fn layout_horizontal<'a>(
+        &'a self,
+        nodes: &[&'a LayoutNode],
+        rect: LayoutRect,
+        children: &HashMap<&str, Vec<&'a LayoutNode>>,
+        placements: &mut Vec<LayoutPlacement>,
+    ) {
+        let fixed: f32 = nodes
+            .iter()
+            .map(|node| node.preferred_width.unwrap_or(0.0))
+            .sum();
+        let stretch: f32 = nodes
+            .iter()
+            .map(|node| node.horizontal_stretch.max(0.0))
+            .sum();
+        let remaining = (rect.width - fixed).max(0.0);
+        let mut left = rect.left;
+        for node in nodes {
+            let width = node.preferred_width.unwrap_or_else(|| {
+                if stretch > 0.0 {
+                    remaining * node.horizontal_stretch.max(0.0) / stretch
+                } else {
+                    0.0
+                }
+            });
+            let height = node
+                .preferred_height
+                .unwrap_or(rect.height)
+                .min(rect.height);
+            let child_rect = LayoutRect {
+                left,
+                top: rect.top,
+                width: width.min((rect.left + rect.width - left).max(0.0)),
+                height,
+            };
+            self.layout_node(node, child_rect, children, placements);
+            left += width;
+        }
+    }
+
+    fn layout_vertical<'a>(
+        &'a self,
+        nodes: &[&'a LayoutNode],
+        rect: LayoutRect,
+        children: &HashMap<&str, Vec<&'a LayoutNode>>,
+        placements: &mut Vec<LayoutPlacement>,
+    ) {
+        let fixed: f32 = nodes
+            .iter()
+            .map(|node| node.preferred_height.unwrap_or(0.0))
+            .sum();
+        let stretch: f32 = nodes
+            .iter()
+            .map(|node| node.vertical_stretch.max(0.0))
+            .sum();
+        let remaining = (rect.height - fixed).max(0.0);
+        let mut top = rect.top;
+        for node in nodes {
+            let height = node.preferred_height.unwrap_or_else(|| {
+                if stretch > 0.0 {
+                    remaining * node.vertical_stretch.max(0.0) / stretch
+                } else {
+                    0.0
+                }
+            });
+            let width = node.preferred_width.unwrap_or(rect.width).min(rect.width);
+            let child_rect = LayoutRect {
+                left: rect.left,
+                top,
+                width,
+                height: height.min((rect.top + rect.height - top).max(0.0)),
+            };
+            self.layout_node(node, child_rect, children, placements);
+            top += height;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, parent: &str, order: u32, element: LayoutElement) -> LayoutNode {
+        LayoutNode {
+            id: id.into(),
+            parent: Some(parent.into()),
+            order,
+            element,
+            preferred_width: None,
+            preferred_height: None,
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: false,
+            z_index: 0,
+            text: None,
+        }
+    }
+
+    #[test]
+    fn root_window_fills_output_and_stretch_places_preferred_child() {
+        let mut row = node("row", "root", 0, LayoutElement::HorizontalBox);
+        row.vertical_stretch = 1.0;
+        let mut left = node("left", "row", 0, LayoutElement::Stretch);
+        left.horizontal_stretch = 1.0;
+        let mut card = node("card", "row", 1, LayoutElement::Rectangle);
+        card.preferred_width = Some(200.0);
+        card.preferred_height = Some(80.0);
+        card.interactive = true;
+        let tree = LayoutTree::new(vec![LayoutNode::window("root"), row, left, card]).unwrap();
+        let snapshot = tree.layout((800, 480));
+        assert_eq!(
+            snapshot.root,
+            LayoutRect {
+                left: 0.0,
+                top: 0.0,
+                width: 800.0,
+                height: 480.0
+            }
+        );
+        let card = snapshot
+            .placements
+            .iter()
+            .find(|node| node.id == "card")
+            .unwrap();
+        assert_eq!(card.rect.left, 600.0);
+        assert_eq!(card.rect.top, 0.0);
+        assert_eq!(card.rect.width, 200.0);
+        assert_eq!(snapshot.hit_test(100.0, 100.0), None);
+        assert_eq!(snapshot.hit_test(650.0, 20.0), Some("card"));
+    }
+
+    #[test]
+    fn vertical_stretch_uses_remaining_height() {
+        let mut top = node("top", "root", 0, LayoutElement::Rectangle);
+        top.preferred_height = Some(40.0);
+        let mut spacer = node("spacer", "root", 1, LayoutElement::Stretch);
+        spacer.vertical_stretch = 1.0;
+        let mut bottom = node("bottom", "root", 2, LayoutElement::Rectangle);
+        bottom.preferred_height = Some(60.0);
+        let tree = LayoutTree::new(vec![LayoutNode::window("root"), top, spacer, bottom]).unwrap();
+        let snapshot = tree.layout((320, 240));
+        let spacer = snapshot
+            .placements
+            .iter()
+            .find(|node| node.id == "spacer")
+            .unwrap();
+        assert_eq!(spacer.rect.top, 40.0);
+        assert_eq!(spacer.rect.height, 140.0);
+    }
+
+    #[test]
+    fn noninteractive_regions_pass_through() {
+        let mut row = node("row", "root", 0, LayoutElement::HorizontalBox);
+        row.vertical_stretch = 1.0;
+        let mut underlay = node("underlay", "row", 0, LayoutElement::Rectangle);
+        underlay.preferred_width = Some(100.0);
+        underlay.preferred_height = Some(100.0);
+        let mut overlay = node("overlay", "row", 1, LayoutElement::Rectangle);
+        overlay.preferred_width = Some(100.0);
+        overlay.preferred_height = Some(100.0);
+        overlay.interactive = true;
+        overlay.z_index = 10;
+        let tree =
+            LayoutTree::new(vec![LayoutNode::window("root"), row, underlay, overlay]).unwrap();
+        let snapshot = tree.layout((200, 100));
+        assert_eq!(snapshot.hit_test(50.0, 50.0), None);
+        assert_eq!(snapshot.hit_test(150.0, 50.0), Some("overlay"));
+    }
+}

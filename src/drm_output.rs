@@ -200,32 +200,6 @@ impl CropMode {
     }
 }
 
-/// Optional Slint UI composited over an HDMI output.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum UiProfile {
-    #[default]
-    Off,
-    VehicleStatus,
-}
-
-impl UiProfile {
-    /// Parses the `ui_profile` field of an output. Empty means off.
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "" => Ok(Self::Off),
-            "vehicle_status" => Ok(Self::VehicleStatus),
-            other => Err(format!(
-                "unsupported ui_profile '{}': expected \"vehicle_status\" or empty",
-                other
-            )),
-        }
-    }
-
-    pub fn is_enabled(self) -> bool {
-        self != Self::Off
-    }
-}
-
 /// Whether `name` is a kernel HDMI connector name (HDMI-A-1, HDMI-B-2, ...).
 pub fn connector_name_is_hdmi(name: &str) -> bool {
     let name = name.trim().to_ascii_uppercase();
@@ -236,73 +210,21 @@ fn connector_type_is_hdmi(connector_type: u32) -> bool {
     matches!(connector_type, 11 | 12)
 }
 
-/// Logical vehicle-status layout dimensions before the component's 270° rotation.
-pub const VEHICLE_STATUS_LOGICAL_SIZE: (usize, usize) = (420, 132);
-const VEHICLE_STATUS_CARD_RECT: Rect = Rect {
-    left: 12,
-    top: 12,
-    width: 396,
-    height: 108,
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct UiOverlayRegion {
-    pub size: (usize, usize),
-    pub anchor: UiOverlayAnchor,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UiOverlayAnchor {
-    LeftBottom,
-    RightTop,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct UiOverlayLayout {
-    pub logical_size: (usize, usize),
-    pub regions: [UiOverlayRegion; 2],
-    pub region_count: usize,
+    pub model: crate::ui_layout::LayoutTree,
 }
 
 impl UiOverlayLayout {
-    pub(crate) const fn vehicle_status() -> Self {
-        Self {
-            logical_size: VEHICLE_STATUS_LOGICAL_SIZE,
-            regions: [
-                UiOverlayRegion {
-                    size: (
-                        VEHICLE_STATUS_CARD_RECT.width,
-                        VEHICLE_STATUS_CARD_RECT.height,
-                    ),
-                    anchor: UiOverlayAnchor::RightTop,
-                },
-                UiOverlayRegion {
-                    size: (0, 0),
-                    anchor: UiOverlayAnchor::LeftBottom,
-                },
-            ],
-            region_count: 1,
-        }
+    pub(crate) fn empty() -> Self {
+        Self::from_model(
+            crate::ui_layout::LayoutTree::new(vec![crate::ui_layout::LayoutNode::window("root")])
+                .expect("empty UI layout is valid"),
+        )
     }
 
-    pub(crate) fn for_profile(profile: UiProfile) -> Self {
-        match profile {
-            UiProfile::VehicleStatus => Self::vehicle_status(),
-            UiProfile::Off => Self {
-                logical_size: (1, 1),
-                regions: [
-                    UiOverlayRegion {
-                        size: (0, 0),
-                        anchor: UiOverlayAnchor::RightTop,
-                    },
-                    UiOverlayRegion {
-                        size: (0, 0),
-                        anchor: UiOverlayAnchor::LeftBottom,
-                    },
-                ],
-                region_count: 0,
-            },
-        }
+    pub(crate) fn from_model(model: crate::ui_layout::LayoutTree) -> Self {
+        Self { model }
     }
 }
 
@@ -311,8 +233,8 @@ impl UiOverlayLayout {
 pub(crate) struct UiOverlayGeometry {
     pub physical: Rect,
     pub scanout_origin: (usize, usize),
-    pub interactive: [Rect; 2],
-    pub interactive_scanout: [Rect; 2],
+    pub interactive: [Rect; 16],
+    pub interactive_scanout: [Rect; 16],
     pub interactive_count: usize,
 }
 
@@ -376,11 +298,11 @@ fn map_physical_to_scanout(
     }
 }
 
-/// Derives full-surface geometry and child hit regions from a profile layout.
+/// Derives full-surface geometry and child hit regions from the Slint-native layout tree.
 pub(crate) fn overlay_geometry_for_layout(
     output_size: (usize, usize),
     transform: OutputTransform,
-    layout: UiOverlayLayout,
+    layout: &UiOverlayLayout,
 ) -> UiOverlayGeometry {
     let (physical_width, physical_height) = physical_size_for_output(output_size, transform);
     let physical = Rect {
@@ -395,38 +317,36 @@ pub(crate) fn overlay_geometry_for_layout(
         width: 0,
         height: 0,
     };
-    let mut interactive = [empty; 2];
-    let mut interactive_scanout = [empty; 2];
-    for (index, region) in layout
-        .regions
-        .into_iter()
-        .enumerate()
-        .take(layout.region_count)
+    let mut interactive = [empty; 16];
+    let mut interactive_scanout = [empty; 16];
+    let snapshot = layout.model.layout((physical_width, physical_height));
+    let mut interactive_count = 0;
+    for placement in snapshot
+        .placements
+        .iter()
+        .filter(|placement| placement.interactive)
     {
-        let region_physical = match region.anchor {
-            UiOverlayAnchor::RightTop => Rect {
-                left: physical_width.saturating_sub(region.size.0),
-                top: 0,
-                width: region.size.0.min(physical_width),
-                height: region.size.1.min(physical_height),
-            },
-            UiOverlayAnchor::LeftBottom => Rect {
-                left: 0,
-                top: physical_height.saturating_sub(region.size.1),
-                width: region.size.0.min(physical_width),
-                height: region.size.1.min(physical_height),
-            },
+        if interactive_count == interactive.len() {
+            break;
+        }
+        let rect = placement.rect;
+        let region_physical = Rect {
+            left: rect.left.max(0.0).round() as usize,
+            top: rect.top.max(0.0).round() as usize,
+            width: rect.width.max(0.0).round() as usize,
+            height: rect.height.max(0.0).round() as usize,
         };
-        interactive[index] = region_physical;
-        interactive_scanout[index] =
+        interactive[interactive_count] = region_physical;
+        interactive_scanout[interactive_count] =
             map_physical_to_scanout(region_physical, output_size, transform);
+        interactive_count += 1;
     }
     UiOverlayGeometry {
         physical,
         scanout_origin: (0, 0),
         interactive,
         interactive_scanout,
-        interactive_count: layout.region_count.min(interactive.len()),
+        interactive_count,
     }
 }
 
@@ -434,7 +354,7 @@ pub(crate) fn overlay_geometry_for_output(
     output_size: (usize, usize),
     transform: OutputTransform,
 ) -> UiOverlayGeometry {
-    overlay_geometry_for_layout(output_size, transform, UiOverlayLayout::vehicle_status())
+    overlay_geometry_for_layout(output_size, transform, &UiOverlayLayout::empty())
 }
 
 /// Returns true if a point in displayed-panel coordinates is inside the shared physical UI rectangle.
@@ -462,19 +382,13 @@ pub(crate) fn overlay_contains_in_scanout(
     x: f32,
     y: f32,
 ) -> bool {
-    overlay_contains_in_scanout_for_layout(
-        output_size,
-        transform,
-        UiOverlayLayout::vehicle_status(),
-        x,
-        y,
-    )
+    overlay_contains_in_scanout_for_layout(output_size, transform, &UiOverlayLayout::empty(), x, y)
 }
 
 pub(crate) fn overlay_contains_in_scanout_for_layout(
     output_size: (usize, usize),
     transform: OutputTransform,
-    layout: UiOverlayLayout,
+    layout: &UiOverlayLayout,
     x: f32,
     y: f32,
 ) -> bool {
@@ -781,9 +695,10 @@ struct DrmDevice {
     file: Arc<File>,
     #[cfg_attr(not(feature = "slint-ui"), allow(dead_code))]
     id: String,
-    ui_profile: UiProfile,
     ui_only: bool,
     ui_debug_overlay: bool,
+    ui_wasm_state: bool,
+    ui_wasm_guest: PathBuf,
     transform: OutputTransform,
     touch_rotation: u16,
     front: ScanoutBuffer,
@@ -1064,24 +979,21 @@ impl DrmDevice {
                     format!("no connected DRM connector{detail} with a free CRTC"),
                 )
             })?;
-        let mut ui_profile = config.ui_profile;
-        if ui_profile.is_enabled() {
-            if !connector_type_is_hdmi(connector_type) {
-                warn!(
-                    "{} output {}: ui_profile requires an HDMI connector; {} is not HDMI, Slint UI disabled",
-                    NAME, config.id, resolved_connector
-                );
-                ui_profile = UiProfile::Off;
-            } else {
-                #[cfg(not(feature = "slint-ui"))]
-                {
-                    warn!(
-                        "{} output {}: ui_profile requested but this build has no slint-ui feature; Slint UI disabled",
-                        NAME, config.id
-                    );
-                    ui_profile = UiProfile::Off;
-                }
-            }
+        let mut ui_wasm_state = config.ui_wasm_state;
+        if ui_wasm_state && !connector_type_is_hdmi(connector_type) {
+            warn!(
+                "{} output {}: ui_wasm_state requires an HDMI connector; {} is not HDMI, UI disabled",
+                NAME, config.id, resolved_connector
+            );
+            ui_wasm_state = false;
+        }
+        #[cfg(not(feature = "slint-ui-wasm-state"))]
+        if ui_wasm_state {
+            warn!(
+                "{} output {} requested ui_wasm_state but this build has no slint-ui-wasm-state feature; UI disabled",
+                NAME, config.id
+            );
+            ui_wasm_state = false;
         }
         let width = mode.hdisplay as usize;
         let height = mode.vdisplay as usize;
@@ -1114,9 +1026,12 @@ impl DrmDevice {
         Ok(Self {
             file,
             id: config.id.clone(),
-            ui_profile,
+            ui_wasm_state,
+            ui_wasm_guest: config.ui_wasm_guest,
             ui_only: config.ui_only,
             ui_debug_overlay: config.ui_debug_overlay,
+            ui_wasm_state: config.ui_wasm_state,
+            ui_wasm_guest: config.ui_wasm_guest,
             transform: OutputTransform::new(rotation),
             touch_rotation: config.touch_rotation,
             front,
@@ -1184,7 +1099,7 @@ impl DrmDevice {
         #[cfg(feature = "slint-ui")]
         let ui_id = self.id.clone();
         #[cfg(feature = "slint-ui")]
-        let ui_enabled = self.ui_profile.is_enabled();
+        let ui_enabled = self.ui_wasm_state && !self.ui_wasm_guest.as_os_str().is_empty();
         let target_fb_id = {
             let target = if self.active_front {
                 &mut self.back
@@ -1235,7 +1150,8 @@ impl DrmDevice {
                     self.transform,
                     self.touch_rotation,
                     self.ui_debug_overlay,
-                    UiOverlayLayout::for_profile(self.ui_profile),
+                    self.ui_wasm_state,
+                    &self.ui_wasm_guest,
                 );
             }
             target.fb_id
@@ -1317,7 +1233,7 @@ impl DrmDevice {
 
     #[cfg(feature = "slint-ui")]
     fn render_ui_only_frame(&mut self) {
-        if !self.ui_only || !self.ui_profile.is_enabled() {
+        if !self.ui_only || !self.ui_wasm_state {
             return;
         }
         let target_fb_id = {
@@ -1344,7 +1260,8 @@ impl DrmDevice {
                 self.transform,
                 self.touch_rotation,
                 self.ui_debug_overlay,
-                UiOverlayLayout::for_profile(self.ui_profile),
+                self.ui_wasm_state,
+                &self.ui_wasm_guest,
             );
             target.fb_id
         };
@@ -1482,6 +1399,12 @@ static UI_ONLY_RUNNING: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "slint-ui")]
 static UI_OUTPUTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 #[cfg(feature = "slint-ui")]
+static UI_OUTPUT_SIZES: LazyLock<Mutex<HashMap<String, (usize, usize)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(feature = "slint-ui")]
+static UI_LAYOUTS: LazyLock<Mutex<HashMap<String, UiOverlayLayout>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(feature = "slint-ui")]
 static UI_INPUT: LazyLock<Mutex<HashMap<String, VecDeque<QueuedUiPointer>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 #[cfg(feature = "slint-ui")]
@@ -1498,8 +1421,12 @@ struct QueuedUiPointer {
 #[cfg(feature = "slint-ui")]
 struct UiOverlayState {
     generation: u64,
-    engine: Result<crate::ui_engine::UiEngine, crate::ui_engine::UiError>,
+    engine: Option<crate::ui_engine::WasmUiEngine>,
     last_pointer: Option<crate::ui_engine::UiPointerEvent>,
+    #[cfg(feature = "slint-ui-wasm-state")]
+    wasm: Option<crate::ui_wasm::WasmUiStateScript>,
+    #[cfg(feature = "slint-ui-wasm-state")]
+    wasm_tick: u32,
 }
 
 #[cfg(feature = "slint-ui")]
@@ -1514,6 +1441,12 @@ fn clear_ui_state() {
     UI_GENERATION.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut outputs) = UI_OUTPUTS.lock() {
         outputs.clear();
+    }
+    if let Ok(mut sizes) = UI_OUTPUT_SIZES.lock() {
+        sizes.clear();
+    }
+    if let Ok(mut layouts) = UI_LAYOUTS.lock() {
+        layouts.clear();
     }
     if let Ok(mut input) = UI_INPUT.lock() {
         input.clear();
@@ -1542,7 +1475,10 @@ fn start_ui_only_renderer() {
         })
     {
         UI_ONLY_RUNNING.store(false, Ordering::Release);
-        warn!("{} failed to start standalone Slint renderer: {}", NAME, err);
+        warn!(
+            "{} failed to start standalone Slint renderer: {}",
+            NAME, err
+        );
     }
 }
 
@@ -1553,6 +1489,16 @@ pub fn ui_enabled_for(id: &str) -> bool {
         .lock()
         .map(|outputs| outputs.contains(id))
         .unwrap_or(false)
+}
+
+/// Returns the latest validated guest layout for native touch hit-testing.
+#[cfg(feature = "slint-ui")]
+pub(crate) fn ui_layout_for(id: &str) -> UiOverlayLayout {
+    UI_LAYOUTS
+        .lock()
+        .ok()
+        .and_then(|layouts| layouts.get(id).cloned())
+        .unwrap_or_else(UiOverlayLayout::empty)
 }
 
 /// Queues a pointer event for the Slint UI of an output. It is dispatched on the video worker
@@ -1618,7 +1564,8 @@ fn render_and_composite_ui(
     transform: OutputTransform,
     touch_rotation: u16,
     debug_overlay: bool,
-    layout: UiOverlayLayout,
+    wasm_state: bool,
+    wasm_guest: &Path,
 ) {
     let generation = UI_GENERATION.load(Ordering::Acquire);
     let events: Vec<crate::ui_engine::UiPointerEvent> = UI_INPUT
@@ -1636,88 +1583,144 @@ fn render_and_composite_ui(
 
     UI_OVERLAYS.with(|overlays| {
         let mut overlays = overlays.borrow_mut();
-        if overlays
-            .values()
-            .any(|state| state.generation != generation)
-        {
-            overlays.retain(|_, state| state.generation == generation);
-        }
+        overlays.retain(|_, state| state.generation == generation);
         let state = overlays.entry(id.to_string()).or_insert_with(|| {
-            let (overlay_width, overlay_height) = overlay_size_for_output(width, height);
-            let geometry = overlay_geometry_for_layout((width, height), transform, layout);
-            let region = geometry.interactive_scanout[0];
-            let logical_size = (height, width);
-            let logical_card = (
-                logical_size
-                    .0
-                    .saturating_sub(region.top.saturating_add(region.height)),
-                region.left,
-                layout.logical_size.0.saturating_sub(24),
-                layout.logical_size.1.saturating_sub(24),
-            );
-            let engine = crate::ui_engine::UiEngine::new_with_surface(
-                overlay_width as u32,
-                overlay_height as u32,
-                logical_size,
-                logical_card,
-            );
-            if let Err(err) = &engine {
-                warn!(
-                    "{} output {}: failed to create the Slint UI: {}",
-                    NAME, id, err
-                );
+            #[cfg(feature = "slint-ui-wasm-state")]
+            let wasm = if wasm_state && !wasm_guest.as_os_str().is_empty() {
+                match crate::ui_wasm::WasmUiStateScript::load(wasm_guest) {
+                    Ok(script) => Some(script),
+                    Err(err) => {
+                        warn!(
+                            "{} output {}: failed to load UI WASM guest {}: {}; overlay disabled",
+                            NAME, id, wasm_guest.display(), err
+                        );
+                        None
+                    }
+                }
+            } else {
+                if wasm_state {
+                    warn!(
+                        "{} output {} enabled ui_wasm_state without ui_wasm_guest; overlay disabled",
+                        NAME, id
+                    );
+                }
+                None
+            };
+            #[cfg(not(feature = "slint-ui-wasm-state"))]
+            let wasm = {
+                let _ = (wasm_state, wasm_guest);
+                None
+            };
+            let engine = wasm.as_ref().and_then(|_| {
+                match crate::ui_engine::WasmUiEngine::new(width as u32, height as u32) {
+                    Ok(engine) => Some(engine),
+                    Err(err) => {
+                        warn!(
+                            "{} output {}: failed to create generic Slint UI: {}; overlay disabled",
+                            NAME, id, err
+                        );
+                        None
+                    }
+                }
+            });
+            if wasm.is_none() || engine.is_none() {
+                if let Ok(mut outputs) = UI_OUTPUTS.lock() {
+                    outputs.remove(id);
+                }
             }
             UiOverlayState {
                 generation,
                 engine,
                 last_pointer: None,
+                #[cfg(feature = "slint-ui-wasm-state")]
+                wasm,
+                #[cfg(feature = "slint-ui-wasm-state")]
+                wasm_tick: 0,
             }
         });
+
         state.last_pointer = events.last().copied().or(state.last_pointer);
-        let Ok(engine) = &mut state.engine else {
-            return;
-        };
-        for event in events {
-            if let Err(err) = engine.overlay_mut().dispatch_pointer_event(&event) {
-                debug!(
-                    "{} output {}: Slint UI ignored a pointer event: {}",
-                    NAME, id, err
-                );
+        #[cfg(feature = "slint-ui-wasm-state")]
+        if let Some(script) = state.wasm.as_mut() {
+            let outputs = UI_OUTPUT_SIZES
+                .lock()
+                .map(|sizes| {
+                    sizes
+                        .iter()
+                        .map(|(id, (width, height))| crate::ui_wasm::RuntimeOutput {
+                            id: id.clone(),
+                            width: *width as u32,
+                            height: *height as u32,
+                            available: true,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            script.set_runtime_outputs(outputs);
+            let mut failed = false;
+            for event in events {
+                if let Err(err) = script.on_pointer(&event) {
+                    warn!(
+                        "{} output {}: UI WASM pointer handler failed: {}; overlay disabled",
+                        NAME, id, err
+                    );
+                    failed = true;
+                    break;
+                }
+            }
+            if !failed {
+                if let Err(err) = script.on_tick(state.wasm_tick) {
+                    warn!(
+                        "{} output {}: UI WASM guest failed: {}; overlay disabled",
+                        NAME, id, err
+                    );
+                    failed = true;
+                } else {
+                    state.wasm_tick = state.wasm_tick.wrapping_add(1);
+                }
+            }
+            if failed {
+                state.wasm = None;
+                state.engine = None;
+                if let Ok(mut outputs) = UI_OUTPUTS.lock() {
+                    outputs.remove(id);
+                }
             }
         }
-        engine
-            .overlay_mut()
-            .set_click_count(ui_click_count(id), "render");
-        if debug_overlay {
-            let debug = state
-                .last_pointer
-                .map(|event| crate::ui_engine::UiDebugInfo {
-                    raw_x: event.raw_x,
-                    raw_y: event.raw_y,
-                    display_x: event.display_x,
-                    display_y: event.display_y,
-                    ui_x: event.x,
-                    ui_y: event.y,
-                    touch_rotation,
-                    output_rotation: transform.rotation(),
-                    has_pointer: true,
-                });
-            engine.set_debug_overlay(Some(debug.unwrap_or(crate::ui_engine::UiDebugInfo {
-                raw_x: 0,
-                raw_y: 0,
-                display_x: 0,
-                display_y: 0,
-                ui_x: 0.0,
-                ui_y: 0.0,
-                touch_rotation,
-                output_rotation: transform.rotation(),
-                has_pointer: false,
-            })));
+
+        let Some(engine) = state.engine.as_mut() else {
+            if let Ok(mut layouts) = UI_LAYOUTS.lock() {
+                layouts.remove(id);
+            }
+            return;
+        };
+        #[cfg(feature = "slint-ui-wasm-state")]
+        let layout = state.wasm.as_ref().and_then(|script| script.state().layout);
+        #[cfg(not(feature = "slint-ui-wasm-state"))]
+        let layout: Option<crate::ui_layout::LayoutTree> = None;
+        let Some(layout) = layout else {
+            if let Ok(mut layouts) = UI_LAYOUTS.lock() {
+                layouts.remove(id);
+            }
+            return;
+        };
+        let active_layout = UiOverlayLayout::from_model(layout);
+        engine.set_layout(&active_layout.model, (width, height));
+        if let Ok(mut layouts) = UI_LAYOUTS.lock() {
+            layouts.insert(id.to_string(), active_layout);
         }
         let frame = engine.render();
         let source_size = (frame.width as usize, frame.height as usize);
         let pixels = &frame.pixels;
-        let geometry = overlay_geometry_for_output((width, height), transform);
+        let geometry = overlay_geometry_for_layout(
+            (width, height),
+            transform,
+            &UI_LAYOUTS
+                .lock()
+                .ok()
+                .and_then(|layouts| layouts.get(id).cloned())
+                .unwrap_or_else(UiOverlayLayout::empty),
+        );
         debug_assert_eq!(source_size, overlay_size_for_output(width, height));
         composite_premultiplied_overlay(
             dst,
@@ -1735,6 +1738,7 @@ fn render_and_composite_ui(
                 }
             },
         );
+        let _ = (debug_overlay, touch_rotation);
     });
 }
 
@@ -1753,11 +1757,14 @@ pub struct OutputConfig {
     pub scaling: bool,
     pub crop: Option<Crop>,
     /// Optional Slint UI composited over the video (HDMI outputs only).
-    pub ui_profile: UiProfile,
-    /// Render the UI without requiring a video channel.
+    /// Render the generic WASM UI without requiring a video channel.
     pub ui_only: bool,
     /// Draw touch/debug diagnostics on a standalone local UI output.
     pub ui_debug_overlay: bool,
+    /// Let the production-gated WASM guest provide the layout tree, state, and event logic.
+    pub ui_wasm_state: bool,
+    /// WASM component path; an empty path disables the guest at runtime.
+    pub ui_wasm_guest: PathBuf,
     /// Touchscreen rotation used for local UI diagnostics.
     pub touch_rotation: u16,
 }
@@ -1818,13 +1825,17 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
                 );
                 sizes.push(Some((device.width, device.height)));
                 #[cfg(feature = "slint-ui")]
-                if device.ui_profile.is_enabled() {
+                if let Ok(mut output_sizes) = UI_OUTPUT_SIZES.lock() {
+                    output_sizes.insert(config.id.clone(), (device.width, device.height));
+                }
+                #[cfg(feature = "slint-ui")]
+                if device.ui_wasm_state && !device.ui_wasm_guest.as_os_str().is_empty() {
                     if let Ok(mut outputs) = UI_OUTPUTS.lock() {
                         outputs.insert(config.id.clone());
                     }
                     info!(
-                        "{} output {}: Slint UI {:?} composited on {}",
-                        NAME, config.id, device.ui_profile, device.id
+                        "{} output {}: generic WASM Slint UI composited on {}",
+                        NAME, config.id, device.id
                     );
                     standalone_ui |= device.ui_only;
                 }
@@ -2094,15 +2105,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_profile_helpers() {
-        assert_eq!(UiProfile::parse(""), Ok(UiProfile::Off));
-        assert_eq!(
-            UiProfile::parse(" vehicle_status "),
-            Ok(UiProfile::VehicleStatus)
-        );
-        assert!(!UiProfile::Off.is_enabled());
-        assert!(UiProfile::VehicleStatus.is_enabled());
-        assert!(UiProfile::parse("unknown").is_err());
+    fn generic_ui_requires_hdmi_connectors() {
         assert!(connector_name_is_hdmi("HDMI-A-1"));
         assert!(connector_name_is_hdmi("hdmi-b-2"));
         assert!(!connector_name_is_hdmi("DSI-1"));
@@ -2113,61 +2116,70 @@ mod tests {
     }
 
     #[test]
-    fn overlay_layout_is_full_surface_with_right_top_interactive_child() {
+    fn overlay_layout_uses_window_fill_and_native_stretch() {
         let output = (400, 1280);
         let transform = OutputTransform::new(270);
         assert_eq!(overlay_size_for_output(output.0, output.1), output);
         let geometry = overlay_geometry_for_output(output, transform);
-        // The 400x1280 scanout is rotated into a 1280x400 physical panel.
         assert_eq!(geometry.physical, rect(0, 0, 1280, 400));
-        assert_eq!(geometry.interactive[0], rect(884, 0, 396, 108));
-        assert_eq!(geometry.interactive_scanout[0], rect(0, 0, 108, 396));
-        assert_eq!(geometry.interactive_count, 1);
-        assert!(overlay_contains_for_output(
+        assert_eq!(geometry.interactive_count, 0);
+        assert!(!overlay_contains_for_output(
             output, transform, 1279.0, 107.0
-        ));
-        assert!(!overlay_contains_for_output(
-            output, transform, 1280.0, 107.0
-        ));
-        assert!(!overlay_contains_for_output(
-            output, transform, 1279.0, 108.0
-        ));
-        assert!(!overlay_contains_for_output(output, transform, 883.9, 0.0));
-        assert!(overlay_contains_in_scanout(output, transform, 107.0, 395.0));
-        assert!(!overlay_contains_in_scanout(
-            output, transform, 108.0, 395.0
-        ));
-        assert!(!overlay_contains_in_scanout(
-            output, transform, 107.0, 396.0
         ));
     }
 
     #[test]
-    fn overlay_layout_supports_multiple_anchored_children() {
-        let layout = UiOverlayLayout {
-            logical_size: VEHICLE_STATUS_LOGICAL_SIZE,
-            regions: [
-                UiOverlayRegion {
-                    size: (396, 108),
-                    anchor: UiOverlayAnchor::RightTop,
-                },
-                UiOverlayRegion {
-                    size: (200, 80),
-                    anchor: UiOverlayAnchor::LeftBottom,
-                },
-            ],
-            region_count: 2,
-        };
-        let geometry = overlay_geometry_for_layout((400, 1280), OutputTransform::new(270), layout);
-        assert_eq!(geometry.interactive[0], rect(884, 0, 396, 108));
-        assert_eq!(geometry.interactive[1], rect(0, 320, 200, 80));
-        assert_eq!(geometry.interactive_count, 2);
-        assert!(!overlay_contains_for_output(
-            (400, 1280),
-            OutputTransform::new(270),
-            100.0,
-            100.0
+    fn missing_guest_layout_has_no_interactive_overlay() {
+        let output = (400, 1280);
+        let transform = OutputTransform::new(270);
+        let layout = UiOverlayLayout::empty();
+        let geometry = overlay_geometry_for_layout(output, transform, &layout);
+        assert_eq!(geometry.interactive_count, 0);
+        assert!(!overlay_contains_in_scanout_for_layout(
+            output, transform, &layout, 10.0, 10.0
         ));
+    }
+
+    #[test]
+    fn guest_layout_hit_testing_keeps_noninteractive_surface_transparent() {
+        use crate::ui_layout::{LayoutElement, LayoutNode, LayoutTree};
+        let mut row = LayoutNode {
+            id: "row".into(),
+            parent: Some("root".into()),
+            order: 0,
+            element: LayoutElement::HorizontalBox,
+            preferred_width: None,
+            preferred_height: Some(80.0),
+            horizontal_stretch: 1.0,
+            vertical_stretch: 0.0,
+            interactive: false,
+            z_index: 0,
+            text: None,
+        };
+        row.horizontal_stretch = 1.0;
+        let mut spacer = LayoutNode::stretch("spacer", "row", 0);
+        spacer.horizontal_stretch = 1.0;
+        let mut button = LayoutNode {
+            id: "button".into(),
+            parent: Some("row".into()),
+            order: 1,
+            element: LayoutElement::Rectangle,
+            preferred_width: Some(120.0),
+            preferred_height: Some(80.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 1,
+            text: None,
+        };
+        button.interactive = true;
+        let layout = UiOverlayLayout::from_model(
+            LayoutTree::new(vec![LayoutNode::window("root"), row, spacer, button]).unwrap(),
+        );
+        let snapshot = layout.model.layout((640, 480));
+        assert_eq!(snapshot.root.width, 640.0);
+        assert_eq!(snapshot.hit_test(10.0, 10.0), None);
+        assert_eq!(snapshot.hit_test(550.0, 20.0), Some("button"));
     }
 
     #[cfg(feature = "slint-ui")]

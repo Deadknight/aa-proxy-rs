@@ -63,7 +63,7 @@ impl Axis {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct TouchTransform {
     /// Clockwise, in degrees.
     rotation: u16,
@@ -114,10 +114,7 @@ impl TouchTransform {
             rotation,
             output_transform,
             screen_size: output.screen_size,
-            ui_layout: crate::drm_output::UiOverlayLayout::for_profile(
-                crate::drm_output::UiProfile::parse(&output.profile.ui_profile)
-                    .unwrap_or(crate::drm_output::UiProfile::Off),
-            ),
+            ui_layout: crate::drm_output::UiOverlayLayout::empty(),
             x: axis(
                 shown.left,
                 shown.width,
@@ -450,11 +447,15 @@ fn run_device(
         let normalized_y = normalize(sample.y, range_y);
         let position = transform.map(normalized_x, normalized_y);
         let ui_position = local_ui.then(|| transform.map_to_panel(normalized_x, normalized_y));
+        #[cfg(feature = "slint-ui")]
+        let ui_layout = crate::drm_output::ui_layout_for(output_id);
+        #[cfg(not(feature = "slint-ui"))]
+        let ui_layout = transform.ui_layout.clone();
         let geometry = local_ui.then(|| {
             crate::drm_output::overlay_geometry_for_layout(
                 transform.screen_size,
                 transform.output_transform,
-                transform.ui_layout,
+                &ui_layout,
             )
         });
         let overlay_position = ui_position.zip(geometry).map(|((x, y), geometry)| {
@@ -470,7 +471,7 @@ fn run_device(
                     crate::drm_output::overlay_contains_in_scanout_for_layout(
                         transform.screen_size,
                         transform.output_transform,
-                        transform.ui_layout,
+                        &ui_layout,
                         x,
                         y,
                     ),

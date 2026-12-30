@@ -1,6 +1,0 @@
-[workspace]
-members = ["host", "guest"]
-resolver = "2"
-
-# Prototype-only harness: isolated from the main aa-proxy-rs package and its
-# default feature set. See README.md.

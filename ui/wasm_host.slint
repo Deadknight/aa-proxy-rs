@@ -1,0 +1,41 @@
+import { HorizontalBox } from "std-widgets.slint";
+
+export struct WasmLayoutItem {
+    text: string,
+    preferred-width: length,
+    preferred-height: length,
+    horizontal-stretch: float,
+    vertical-stretch: float,
+    interactive: bool,
+}
+
+// Generic host surface. The WASM model is flattened into these native Slint
+// layout items by the host; no native vehicle-specific profile is provided.
+export component WasmHost inherits Window {
+    background: transparent;
+    in property <[WasmLayoutItem]> items;
+
+    HorizontalBox {
+        width: parent.width;
+        height: parent.height;
+        spacing: 0px;
+
+        for item in root.items: Rectangle {
+            preferred-width: item.preferred-width;
+            preferred-height: item.preferred-height;
+            horizontal-stretch: item.horizontal-stretch;
+            vertical-stretch: item.vertical-stretch;
+            background: transparent;
+
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: item.text;
+                color: #f5faff;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

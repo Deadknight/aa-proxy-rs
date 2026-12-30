@@ -59,6 +59,9 @@ pub mod ssl_rustls;
 pub mod touch;
 #[cfg(feature = "slint-ui")]
 pub mod ui_engine;
+pub mod ui_layout;
+#[cfg(feature = "slint-ui-wasm-state")]
+pub mod ui_wasm;
 pub mod usb_functionfs;
 pub mod usb_stream;
 pub mod v4l2_m2m;
