@@ -70,6 +70,7 @@ struct TouchTransform {
     /// Shared output transform from video orientation into panel orientation.
     output_transform: OutputTransform,
     screen_size: (usize, usize),
+    ui_layout: crate::drm_output::UiOverlayLayout,
     x: Axis,
     y: Axis,
 }
@@ -113,6 +114,10 @@ impl TouchTransform {
             rotation,
             output_transform,
             screen_size: output.screen_size,
+            ui_layout: crate::drm_output::UiOverlayLayout::for_profile(
+                crate::drm_output::UiProfile::parse(&output.profile.ui_profile)
+                    .unwrap_or(crate::drm_output::UiProfile::Off),
+            ),
             x: axis(
                 shown.left,
                 shown.width,
@@ -433,6 +438,7 @@ fn run_device(
     let range_y = axis_range(device, ABS_MT_POSITION_Y, ABS_Y)?;
     let mut state = TouchState::default();
     let mut routing = TouchRouting::default();
+    let mut last_ui_move: Option<(bool, i32, i32)> = None;
     while !tx.is_closed() {
         let Some((event_type, code, value)) = read_event(device.as_raw_fd())? else {
             continue;
@@ -444,13 +450,27 @@ fn run_device(
         let normalized_y = normalize(sample.y, range_y);
         let position = transform.map(normalized_x, normalized_y);
         let ui_position = local_ui.then(|| transform.map_to_panel(normalized_x, normalized_y));
+        let geometry = local_ui.then(|| {
+            crate::drm_output::overlay_geometry_for_layout(
+                transform.screen_size,
+                transform.output_transform,
+                transform.ui_layout,
+            )
+        });
+        let overlay_position = ui_position.zip(geometry).map(|((x, y), geometry)| {
+            (
+                x - geometry.scanout_origin.0 as f32,
+                y - geometry.scanout_origin.1 as f32,
+            )
+        });
         let send_to_ui = match ui_position {
             Some((x, y)) => {
                 routing.route(
                     sample.action,
-                    crate::drm_output::overlay_contains_in_scanout(
+                    crate::drm_output::overlay_contains_in_scanout_for_layout(
                         transform.screen_size,
                         transform.output_transform,
+                        transform.ui_layout,
                         x,
                         y,
                     ),
@@ -458,28 +478,45 @@ fn run_device(
             }
             None => false,
         };
-        debug!(
-            "{} output {}: {:?} raw=({}, {}) display={:?} ui={:?}",
-            NAME, output_id, sample.action, sample.x, sample.y, position, ui_position
-        );
+        if local_ui {
+            let is_move = sample.action == PointerAction::ACTION_MOVED;
+            let move_key =
+                overlay_position.map(|(x, y)| (send_to_ui, x.round() as i32, y.round() as i32));
+            let should_log = !is_move || move_key != last_ui_move;
+            if should_log {
+                let (panel_x, panel_y) = ui_position.unwrap_or((f32::NAN, f32::NAN));
+                let (overlay_x, overlay_y) = overlay_position.unwrap_or((f32::NAN, f32::NAN));
+                debug!(
+                    "{} output {} local UI {:?} accepted={} panel=({panel_x:.1}, {panel_y:.1}) \
+                     overlay=({overlay_x:.1}, {overlay_y:.1}) \
+                     click_state_before/after=not-dispatched incremented=false",
+                    NAME, output_id, sample.action, send_to_ui
+                );
+            }
+            if is_move {
+                last_ui_move = move_key;
+            } else {
+                last_ui_move = None;
+            }
+        }
         if send_to_ui {
             #[cfg(feature = "slint-ui")]
-            if let Some((x, y)) = ui_position {
+            if let (Some((panel_x, panel_y)), Some((overlay_x, overlay_y))) =
+                (ui_position, overlay_position)
+            {
                 let action = match sample.action {
                     PointerAction::ACTION_DOWN => crate::ui_engine::UiPointerAction::Down,
                     PointerAction::ACTION_MOVED => crate::ui_engine::UiPointerAction::Move,
                     _ => crate::ui_engine::UiPointerAction::Up,
                 };
-                let geometry = crate::drm_output::overlay_geometry_for_output(
-                    transform.screen_size,
-                    transform.output_transform,
-                );
                 crate::drm_output::queue_ui_pointer(
                     output_id,
                     crate::ui_engine::UiPointerEvent {
-                        x: x - geometry.scanout_origin.0 as f32,
-                        y: y - geometry.scanout_origin.1 as f32,
+                        x: overlay_x,
+                        y: overlay_y,
                         action,
+                        panel_x,
+                        panel_y,
                         raw_x: sample.x,
                         raw_y: sample.y,
                         display_x: position.0,
@@ -733,7 +770,7 @@ mod tests {
         let bottom_right = transform.map_to_panel(1.0, 1.0);
         assert!((bottom_right.0 - 399.0).abs() < 0.01 && (bottom_right.1 - 0.0).abs() < 0.01);
 
-        let card_point = transform.map_to_panel(0.05, 0.9);
+        let card_point = transform.map_to_panel(0.95, 0.05);
         assert!(crate::drm_output::overlay_contains_in_scanout(
             (400, 1280),
             transform.output_transform,
@@ -753,25 +790,44 @@ mod tests {
         let transform = TouchTransform::new(&output(profile, output_size));
         let geometry =
             crate::drm_output::overlay_geometry_for_output(output_size, transform.output_transform);
-        let scanout = geometry.scanout_origin;
-        let scanout_size = (geometry.physical.width, geometry.physical.height);
+        let physical = geometry.interactive[0];
+        let scanout = geometry.interactive_scanout[0];
+        let physical_size = (geometry.physical.width, geometry.physical.height);
+        let edge = 0.5;
+        let physical_width = physical_size.0 as f32;
+        let physical_height = physical_size.1 as f32;
         let raw_corners = [
-            (0.0, geometry.physical.top as f32 / 1279.0),
             (
-                (geometry.physical.width - 1) as f32 / 399.0,
-                geometry.physical.top as f32 / 1279.0,
+                (physical.left as f32 + edge) / physical_width,
+                (physical.top as f32 + edge) / physical_height,
             ),
-            (0.0, 1.0),
-            ((geometry.physical.width - 1) as f32 / 399.0, 1.0),
+            (
+                (physical.left + physical.width) as f32 / physical_width - edge / physical_width,
+                (physical.top as f32 + edge) / physical_height,
+            ),
+            (
+                (physical.left as f32 + edge) / physical_width,
+                (physical.top + physical.height) as f32 / physical_height - edge / physical_height,
+            ),
+            (
+                (physical.left + physical.width) as f32 / physical_width - edge / physical_width,
+                (physical.top + physical.height) as f32 / physical_height - edge / physical_height,
+            ),
         ];
         let expected_scanout_corners = [
-            (scanout.0 as f32, (scanout.1 + scanout_size.1 - 1) as f32),
             (
-                (scanout.0 + scanout_size.0 - 1) as f32,
-                (scanout.1 + scanout_size.1 - 1) as f32,
+                scanout.left as f32 + edge,
+                (scanout.top + scanout.height) as f32 - edge,
             ),
-            (scanout.0 as f32, scanout.1 as f32),
-            ((scanout.0 + scanout_size.0 - 1) as f32, scanout.1 as f32),
+            (scanout.left as f32 + edge, scanout.top as f32 + edge),
+            (
+                (scanout.left + scanout.width) as f32 - edge,
+                (scanout.top + scanout.height) as f32 - edge,
+            ),
+            (
+                (scanout.left + scanout.width) as f32 - edge,
+                scanout.top as f32 + edge,
+            ),
         ];
         for ((raw_x, raw_y), (expected_x, expected_y)) in
             raw_corners.into_iter().zip(expected_scanout_corners)

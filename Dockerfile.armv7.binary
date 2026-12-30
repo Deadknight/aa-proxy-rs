@@ -86,9 +86,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         cp target/aarch64-unknown-linux-gnu/debug/aa-proxy-rs /out/aa-proxy-rs; \
     fi
 
-FROM scratch AS export
+FROM scratch AS artifact
 COPY --from=builder /out/aa-proxy-rs /aa-proxy-rs
 
+# Compatibility target for existing named-image/export workflows.
+FROM artifact AS export
+
+# Artifact-only export avoids loading image layers into the local Docker store:
+# docker buildx build -f Dockerfile.armv7.binary --target artifact \
+#   --output type=local,dest=./output --build-arg BUILD_PROFILE=release .
+# Existing target remains available:
 # DOCKER_BUILDKIT=1 docker build -f Dockerfile.armv7.binary --target export --output type=local,dest=./output --build-arg BUILD_PROFILE=release .
 # BuildKit registry/git caches are reusable but externally bounded; prune stale cache without
 # touching source or images: docker buildx prune --filter until=168h --max-used-space 10gb --force

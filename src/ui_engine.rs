@@ -7,6 +7,7 @@
 //! Slint components and its platform abstraction are thread-local, so [`UiEngine`] and
 //! [`SlintOverlay`] must be created and used on the same thread (they are not `Send`).
 
+use log::debug;
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
 };
@@ -64,36 +65,49 @@ pub enum UiPointerAction {
     Up,
 }
 
+/// Rust-owned click state; the Slint `click-count` property is a display-only mirror.
+/// This state is stored by the DRM UI queue, not by a thread-local Slint overlay.
 #[derive(Debug, Default)]
-struct ClickState {
+pub(crate) struct ClickState {
     down: bool,
     count: i32,
 }
 
 impl ClickState {
-    fn completed_click(&mut self, action: UiPointerAction) -> Option<i32> {
+    pub(crate) fn completed_click(&mut self, action: UiPointerAction) -> bool {
         match action {
             UiPointerAction::Down => {
                 self.down = true;
-                None
+                false
             }
             UiPointerAction::Up if self.down => {
                 self.down = false;
                 self.count = self.count.saturating_add(1);
-                Some(self.count)
+                true
             }
-            UiPointerAction::Up => None,
-            UiPointerAction::Move => None,
+            UiPointerAction::Up | UiPointerAction::Move => false,
         }
+    }
+
+    pub(crate) fn count(&self) -> i32 {
+        self.count
+    }
+
+    pub(crate) fn down(&self) -> bool {
+        self.down
     }
 }
 
 /// One pointer event in Slint logical (window) coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiPointerEvent {
+    /// Overlay-local coordinates in the rotated Slint frame.
     pub x: f32,
     pub y: f32,
     pub action: UiPointerAction,
+    /// Physical panel coordinates before subtracting the shared scanout origin.
+    pub panel_x: f32,
+    pub panel_y: f32,
     pub raw_x: i32,
     pub raw_y: i32,
     pub display_x: u32,
@@ -204,7 +218,6 @@ pub struct SlintOverlay {
     logical_height: u32,
     logical_pixels: Vec<PremultipliedRgbaColor>,
     frame: RenderedOverlay,
-    click_state: RefCell<ClickState>,
 }
 
 impl SlintOverlay {
@@ -212,6 +225,28 @@ impl SlintOverlay {
     /// pixels. Installs the minimal offscreen Slint platform on the current thread on first use;
     /// if another Slint platform was already installed on this thread, this returns an error.
     pub fn new(width: u32, height: u32) -> Result<Self, UiError> {
+        Self::new_with_surface(
+            width,
+            height,
+            (
+                VEHICLE_STATUS_SIZE.0 as usize,
+                VEHICLE_STATUS_SIZE.1 as usize,
+            ),
+            (
+                12,
+                12,
+                (VEHICLE_STATUS_SIZE.0 as usize).saturating_sub(24),
+                (VEHICLE_STATUS_SIZE.1 as usize).saturating_sub(24),
+            ),
+        )
+    }
+
+    pub fn new_with_surface(
+        width: u32,
+        height: u32,
+        logical_size: (usize, usize),
+        card: (usize, usize, usize, usize),
+    ) -> Result<Self, UiError> {
         let pixel_count = (width as usize)
             .checked_mul(height as usize)
             .ok_or(UiError::InvalidSize)?;
@@ -224,11 +259,15 @@ impl SlintOverlay {
         let window = LAST_WINDOW
             .with(|slot| slot.borrow_mut().take())
             .ok_or(UiError::WindowAdapterUnavailable)?;
-        let (logical_width, logical_height) = VEHICLE_STATUS_SIZE;
+        let (logical_width, logical_height) = (logical_size.0 as u32, logical_size.1 as u32);
         let logical_pixel_count = (logical_width as usize)
             .checked_mul(logical_height as usize)
             .ok_or(UiError::InvalidSize)?;
         window.set_size(PhysicalSize::new(logical_width, logical_height));
+        ui.set_card_x(card.0 as f32);
+        ui.set_card_y(card.1 as f32);
+        ui.set_card_width(card.2 as f32);
+        ui.set_card_height(card.3 as f32);
         ui.show()
             .map_err(|err| UiError::Component(err.to_string()))?;
 
@@ -245,7 +284,6 @@ impl SlintOverlay {
                 height,
                 pixels: vec![PremultipliedRgbaColor::default(); pixel_count],
             },
-            click_state: RefCell::new(ClickState::default()),
         })
     }
 
@@ -303,10 +341,28 @@ impl SlintOverlay {
 
     /// Dispatches a pointer event in physical rotated-overlay coordinates (origin top-left).
     /// The 270° physical rotation is inverted before Slint hit-testing.
-    pub fn dispatch_pointer(&self, x: f32, y: f32, action: UiPointerAction) -> Result<(), UiError> {
-        let (x, y) = self.physical_to_logical(x, y);
-        let position = LogicalPosition::new(x, y);
-        let event = match action {
+    pub fn dispatch_pointer(
+        &mut self,
+        x: f32,
+        y: f32,
+        action: UiPointerAction,
+    ) -> Result<(), UiError> {
+        self.dispatch_pointer_at_panel(x, y, action)
+    }
+
+    pub(crate) fn dispatch_pointer_event(&mut self, event: &UiPointerEvent) -> Result<(), UiError> {
+        self.dispatch_pointer_at_panel(event.x, event.y, event.action)
+    }
+
+    fn dispatch_pointer_at_panel(
+        &mut self,
+        x: f32,
+        y: f32,
+        action: UiPointerAction,
+    ) -> Result<(), UiError> {
+        let (logical_x, logical_y) = self.physical_to_logical(x, y);
+        let position = LogicalPosition::new(logical_x, logical_y);
+        let window_event = match action {
             UiPointerAction::Down => WindowEvent::PointerPressed {
                 position,
                 button: PointerEventButton::Left,
@@ -318,12 +374,20 @@ impl SlintOverlay {
             },
         };
         self.window
-            .try_dispatch_event(event)
+            .try_dispatch_event(window_event)
             .map_err(|err| UiError::Platform(err.to_string()))?;
-        if let Some(count) = self.click_state.borrow_mut().completed_click(action) {
-            self.ui.set_click_count(count);
-        }
         Ok(())
+    }
+
+    pub(crate) fn set_click_count(&self, rust_count: i32, source: &'static str) {
+        let slint_count = self.ui.get_click_count();
+        if slint_count != rust_count {
+            debug!(
+                "local UI click-count mirror source={source} rust_count={rust_count} \
+                 slint_before={slint_count} slint_after={rust_count}"
+            );
+            self.ui.set_click_count(rust_count);
+        }
     }
 
     fn physical_to_logical(&self, x: f32, y: f32) -> (f32, f32) {
@@ -369,6 +433,17 @@ impl UiEngine {
     pub fn new(width: u32, height: u32) -> Result<Self, UiError> {
         Ok(Self {
             overlay: SlintOverlay::new(width, height)?,
+        })
+    }
+
+    pub fn new_with_surface(
+        width: u32,
+        height: u32,
+        logical_size: (usize, usize),
+        card: (usize, usize, usize, usize),
+    ) -> Result<Self, UiError> {
+        Ok(Self {
+            overlay: SlintOverlay::new_with_surface(width, height, logical_size, card)?,
         })
     }
 
@@ -424,20 +499,33 @@ mod tests {
     }
 
     #[test]
+    fn full_surface_layout_keeps_background_transparent() {
+        let mut engine = UiEngine::new_with_surface(400, 1280, (1280, 400), (884, 0, 396, 108))
+            .expect("create full-surface overlay");
+        let frame = engine.render();
+        assert_eq!((frame.width, frame.height), (400, 1280));
+        assert_eq!(frame.pixels[0].alpha, 0);
+        assert!(frame.pixels.iter().any(|pixel| pixel.alpha > 0));
+    }
+
+    #[test]
     fn physical_rotation_maps_hitbox_corners_back_to_logical_card() {
         assert_eq!(physical_to_logical(0.0, 0.0, 420), (419.0, 0.0));
         assert_eq!(physical_to_logical(131.0, 419.0, 420), (0.0, 131.0));
     }
 
     #[test]
-    fn click_state_counts_completed_gestures_once() {
+    fn click_state_counts_multiple_completed_taps_monotonically() {
         let mut state = ClickState::default();
-        assert_eq!(state.completed_click(UiPointerAction::Down), None);
-        assert_eq!(state.completed_click(UiPointerAction::Move), None);
-        assert_eq!(state.completed_click(UiPointerAction::Up), Some(1));
-        assert_eq!(state.completed_click(UiPointerAction::Up), None);
-        assert_eq!(state.completed_click(UiPointerAction::Down), None);
-        assert_eq!(state.completed_click(UiPointerAction::Up), Some(2));
+        assert!(!state.completed_click(UiPointerAction::Up));
+        for expected in 1..=3 {
+            assert!(!state.completed_click(UiPointerAction::Down));
+            assert!(!state.completed_click(UiPointerAction::Move));
+            assert!(state.completed_click(UiPointerAction::Up));
+            assert_eq!(state.count, expected);
+            assert!(!state.completed_click(UiPointerAction::Up));
+            assert_eq!(state.count, expected);
+        }
     }
 
     #[test]
@@ -450,15 +538,15 @@ mod tests {
     fn dispatches_pointer_events_to_the_ui() {
         let mut engine = UiEngine::new(132, 420).expect("create offscreen Slint overlay");
         engine
-            .overlay()
+            .overlay_mut()
             .dispatch_pointer(50.0, 50.0, UiPointerAction::Down)
             .expect("pointer press");
         engine
-            .overlay()
+            .overlay_mut()
             .dispatch_pointer(60.0, 55.0, UiPointerAction::Move)
             .expect("pointer move");
         engine
-            .overlay()
+            .overlay_mut()
             .dispatch_pointer(60.0, 55.0, UiPointerAction::Up)
             .expect("pointer release");
         let frame = engine.render();

@@ -316,7 +316,7 @@ crop_w = 0               # 0 = up to the edge of the frame
 crop_h = 0
 ui_profile = ""          # optional Slint UI overlay, "vehicle_status" (HDMI outputs only)
 ui_only = false          # render the UI without requiring an Android Auto video channel
-ui_debug_overlay = false # show local touch coordinates/rotations on standalone UI
+ui_debug_overlay = false # show local touch coordinates/rotations on the Slint UI
                          # requires a binary built with the slint-ui feature (see below)
 
 [[outputs]]
@@ -353,13 +353,12 @@ taken into account. Only one finger is supported. Android Auto decides what a to
 on an auxiliary display, for example, ignores map gestures.
 
 On an HDMI output with `ui_profile = "vehicle_status"` and a binary built with the `slint-ui` feature,
-the Slint vehicle status UI is alpha-composited over the video in the physical left-bottom 132×420
-pixels after crop, rotation and scaling; the vehicle-status card itself is rotated 270 degrees.
-Touches on that rectangle are routed to the Slint UI locally and are not
-sent to Android Auto; touches outside it (and all touches on outputs without a UI profile) work as
-before. `touch_enabled` and `touch_device` are needed for local touch. Changing the UI profile applies
-after the next Android Auto reconnect; other outputs, the head unit video and the H.264 text overlay
-are not changed.
+the Slint UI is rendered into a full-output transparent surface after crop, rotation and scaling.
+The vehicle-status card is one anchored child (currently the physical right-top example) rotated 270
+degrees; future profiles can place multiple independent children such as left-bottom and right-top
+panels without changing the full-surface transform. Only interactive child regions consume touches;
+transparent background and other regions pass through to Android Auto as before. `touch_enabled` and
+`touch_device` are needed for local touch. Changing the UI profile applies after the next Android Auto reconnect; other outputs, the head unit video and the H.264 text overlay are not changed.
 
 #### Tuning the V4L2 hardware encoder
 The defaults are the safest choice for car head units. If the picture gets blurry in motion (e.g. a scrolling map), you can experiment with these keys:
@@ -719,15 +718,15 @@ The profile is decided when an Android Auto session starts: reconnect to apply a
 `ui_only = true` to render the Slint UI directly to the selected HDMI connector without binding
 the output to `main`, `cluster`, `aux` or an injected Android Auto display; set `display = ""` in
 that mode. `ui_debug_overlay = true` adds a visible border/crosshair and the last raw touchscreen,
-display, and Slint coordinates plus effective touch/output rotations; it is only active for
-standalone UI output. A non-HDMI connector configured explicitly is rejected; if the connector is auto-selected
-and is not HDMI (or the binary was built without `slint-ui`), the UI is disabled with a warning and
-video output keeps working. The rotated overlay is drawn in the physical left-bottom 132×420 pixels of
-the output. With `touch_enabled` and `touch_device`, touches inside that rectangle are routed through the same output
-rotation/crop mapping to Slint's pointer input and consumed locally (never sent to the phone). In
-standalone mode there is no Android Auto channel, so touches outside the UI are ignored; with a video
-channel they still go to Android Auto as before. A touchscreen on an output whose display has no
-Android Auto input channel is used for the local UI only.
+display, and Slint coordinates plus effective touch/output rotations on any local Slint UI output;
+`ui_only` only controls whether Android Auto video is suppressed. The UI surface follows the output
+dimensions; the current vehicle-status profile's right-top card size is an example, not a generic
+geometry constant. With `touch_enabled` and `touch_device`, only touches inside an interactive child
+region are routed through the same output rotation/crop mapping to Slint's pointer input and consumed
+locally (never sent to the phone). Transparent surface pixels and touches outside child regions pass
+through to Android Auto. In standalone mode there is no Android Auto channel, so touches outside the
+UI are ignored; with a video channel they still go to Android Auto as before. A touchscreen on an
+output whose display has no Android Auto input channel is used for the local UI only.
 
 Build and check it on Linux (Slint 1.13 supports Rust 1.85; the build needs a default system font
 for Slint's glyph embedding, e.g. `fonts-dejavu-core` on Debian/Ubuntu; the Dockerfiles install it):

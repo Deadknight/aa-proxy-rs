@@ -10,6 +10,11 @@ export component VehicleStatus inherits Window {
     in property <string> gear-text: "Gear --";
     in property <string> status-text: "Vehicle status";
     in property <bool> parking-brake: false;
+    in property <length> card-x: 12px;
+    in property <length> card-y: 12px;
+    in property <length> card-width: 396px;
+    in property <length> card-height: 108px;
+    // Display-only mirror; click state is owned by the Rust event lifecycle.
     in property <int> click-count: 0;
     in property <bool> debug-overlay: false;
     in property <string> debug-text: "";
@@ -17,10 +22,10 @@ export component VehicleStatus inherits Window {
     in property <float> debug-y: 0;
 
     Rectangle {
-        x: 12px;
-        y: 12px;
-        width: parent.width - 24px;
-        height: parent.height - 24px;
+        x: root.card-x;
+        y: root.card-y;
+        width: root.card-width;
+        height: root.card-height;
         background: #101620e6;
         border-radius: 12px;
         border-width: 1px;

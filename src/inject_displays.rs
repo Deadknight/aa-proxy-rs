@@ -230,7 +230,7 @@ pub struct DrmOutputProfile {
     pub ui_profile: String,
     /// Render the Slint UI directly to this output without an Android Auto video channel.
     pub ui_only: bool,
-    /// Draw touch/debug diagnostics on a standalone local UI output.
+    /// Draw touch/debug diagnostics on the local Slint UI output.
     pub ui_debug_overlay: bool,
 }
 
@@ -824,11 +824,13 @@ mod tests {
         std::fs::write(
             &path,
             "[[outputs]]\nid = \"hdmi-1\"\nenabled = true\nconnector = \"HDMI-A-1\"\n\
-             ui_profile = \"vehicle_status\"\n",
+             ui_profile = \"vehicle_status\"\nui_debug_overlay = true\n",
         )
         .unwrap();
         let outputs = drm_outputs(&path).unwrap();
         assert_eq!(outputs[0].ui_profile, "vehicle_status");
+        assert!(outputs[0].ui_debug_overlay);
+        assert!(!outputs[0].ui_only);
         assert!(toml_edit::ser::to_string_pretty(&outputs[0])
             .unwrap()
             .contains("ui_profile = \"vehicle_status\""));

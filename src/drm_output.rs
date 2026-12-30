@@ -236,47 +236,205 @@ fn connector_type_is_hdmi(connector_type: u32) -> bool {
     matches!(connector_type, 11 | 12)
 }
 
-/// Size of the Slint overlay buffer in physical pixels after the vehicle-status card rotates 270°.
-pub const UI_OVERLAY_SIZE: (usize, usize) = (132, 420);
+/// Logical vehicle-status layout dimensions before the component's 270° rotation.
+pub const VEHICLE_STATUS_LOGICAL_SIZE: (usize, usize) = (420, 132);
+const VEHICLE_STATUS_CARD_RECT: Rect = Rect {
+    left: 12,
+    top: 12,
+    width: 396,
+    height: 108,
+};
 
-/// Fits the rotated UI overlay to the available DRM surface.
-pub fn overlay_size_for_output(output_width: usize, output_height: usize) -> (usize, usize) {
-    (
-        UI_OVERLAY_SIZE.0.min(output_width),
-        UI_OVERLAY_SIZE.1.min(output_height),
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UiOverlayRegion {
+    pub size: (usize, usize),
+    pub anchor: UiOverlayAnchor,
 }
 
-/// Physical rectangle and scanout origin for the rotated vehicle-status UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiOverlayAnchor {
+    LeftBottom,
+    RightTop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UiOverlayLayout {
+    pub logical_size: (usize, usize),
+    pub regions: [UiOverlayRegion; 2],
+    pub region_count: usize,
+}
+
+impl UiOverlayLayout {
+    pub(crate) const fn vehicle_status() -> Self {
+        Self {
+            logical_size: VEHICLE_STATUS_LOGICAL_SIZE,
+            regions: [
+                UiOverlayRegion {
+                    size: (
+                        VEHICLE_STATUS_CARD_RECT.width,
+                        VEHICLE_STATUS_CARD_RECT.height,
+                    ),
+                    anchor: UiOverlayAnchor::RightTop,
+                },
+                UiOverlayRegion {
+                    size: (0, 0),
+                    anchor: UiOverlayAnchor::LeftBottom,
+                },
+            ],
+            region_count: 1,
+        }
+    }
+
+    pub(crate) fn for_profile(profile: UiProfile) -> Self {
+        match profile {
+            UiProfile::VehicleStatus => Self::vehicle_status(),
+            UiProfile::Off => Self {
+                logical_size: (1, 1),
+                regions: [
+                    UiOverlayRegion {
+                        size: (0, 0),
+                        anchor: UiOverlayAnchor::RightTop,
+                    },
+                    UiOverlayRegion {
+                        size: (0, 0),
+                        anchor: UiOverlayAnchor::LeftBottom,
+                    },
+                ],
+                region_count: 0,
+            },
+        }
+    }
+}
+
+/// Full output surface plus interactive child regions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UiOverlayGeometry {
     pub physical: Rect,
     pub scanout_origin: (usize, usize),
+    pub interactive: [Rect; 2],
+    pub interactive_scanout: [Rect; 2],
+    pub interactive_count: usize,
 }
 
-/// Derives the single UI rectangle from the observed physical left-bottom anchor.
+/// Fits a full transparent UI surface to the DRM output.
+pub fn overlay_size_for_output(output_width: usize, output_height: usize) -> (usize, usize) {
+    (output_width, output_height)
+}
+
+fn physical_size_for_output(
+    output_size: (usize, usize),
+    transform: OutputTransform,
+) -> (usize, usize) {
+    match transform.rotation() {
+        90 | 270 => (output_size.1, output_size.0),
+        _ => output_size,
+    }
+}
+
+fn map_physical_to_scanout(
+    physical: Rect,
+    output_size: (usize, usize),
+    transform: OutputTransform,
+) -> Rect {
+    let (physical_width, physical_height) = physical_size_for_output(output_size, transform);
+    let points = [
+        (physical.left as f32, physical.top as f32),
+        (
+            (physical.left + physical.width) as f32,
+            (physical.top + physical.height) as f32,
+        ),
+        ((physical.left + physical.width) as f32, physical.top as f32),
+        (
+            physical.left as f32,
+            (physical.top + physical.height) as f32,
+        ),
+    ];
+    let mut left = f32::INFINITY;
+    let mut top = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for (x, y) in points {
+        let (x, y) = match transform.rotation() {
+            90 => (1.0 - y / physical_height as f32, x / physical_width as f32),
+            180 => (
+                1.0 - x / physical_width as f32,
+                1.0 - y / physical_height as f32,
+            ),
+            270 => (y / physical_height as f32, 1.0 - x / physical_width as f32),
+            _ => (x / physical_width as f32, y / physical_height as f32),
+        };
+        left = left.min(x * output_size.0 as f32);
+        top = top.min(y * output_size.1 as f32);
+        right = right.max(x * output_size.0 as f32);
+        bottom = bottom.max(y * output_size.1 as f32);
+    }
+    Rect {
+        left: left.round().max(0.0) as usize,
+        top: top.round().max(0.0) as usize,
+        width: (right - left).round().max(0.0) as usize,
+        height: (bottom - top).round().max(0.0) as usize,
+    }
+}
+
+/// Derives full-surface geometry and child hit regions from a profile layout.
+pub(crate) fn overlay_geometry_for_layout(
+    output_size: (usize, usize),
+    transform: OutputTransform,
+    layout: UiOverlayLayout,
+) -> UiOverlayGeometry {
+    let (physical_width, physical_height) = physical_size_for_output(output_size, transform);
+    let physical = Rect {
+        left: 0,
+        top: 0,
+        width: physical_width,
+        height: physical_height,
+    };
+    let empty = Rect {
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+    };
+    let mut interactive = [empty; 2];
+    let mut interactive_scanout = [empty; 2];
+    for (index, region) in layout
+        .regions
+        .into_iter()
+        .enumerate()
+        .take(layout.region_count)
+    {
+        let region_physical = match region.anchor {
+            UiOverlayAnchor::RightTop => Rect {
+                left: physical_width.saturating_sub(region.size.0),
+                top: 0,
+                width: region.size.0.min(physical_width),
+                height: region.size.1.min(physical_height),
+            },
+            UiOverlayAnchor::LeftBottom => Rect {
+                left: 0,
+                top: physical_height.saturating_sub(region.size.1),
+                width: region.size.0.min(physical_width),
+                height: region.size.1.min(physical_height),
+            },
+        };
+        interactive[index] = region_physical;
+        interactive_scanout[index] =
+            map_physical_to_scanout(region_physical, output_size, transform);
+    }
+    UiOverlayGeometry {
+        physical,
+        scanout_origin: (0, 0),
+        interactive,
+        interactive_scanout,
+        interactive_count: layout.region_count.min(interactive.len()),
+    }
+}
+
 pub(crate) fn overlay_geometry_for_output(
     output_size: (usize, usize),
     transform: OutputTransform,
 ) -> UiOverlayGeometry {
-    let (width, height) = overlay_size_for_output(output_size.0, output_size.1);
-    let physical = Rect {
-        left: 0,
-        top: output_size.1.saturating_sub(height),
-        width,
-        height,
-    };
-    let right = output_size.0.saturating_sub(width);
-    let bottom = output_size.1.saturating_sub(height);
-    let scanout_origin = match transform.rotation() {
-        90 => (0, bottom),
-        180 | 270 => (right, bottom),
-        _ => (right, 0),
-    };
-    UiOverlayGeometry {
-        physical,
-        scanout_origin,
-    }
+    overlay_geometry_for_layout(output_size, transform, UiOverlayLayout::vehicle_status())
 }
 
 /// Returns true if a point in displayed-panel coordinates is inside the shared physical UI rectangle.
@@ -286,11 +444,14 @@ pub(crate) fn overlay_contains_for_output(
     x: f32,
     y: f32,
 ) -> bool {
-    let physical = overlay_geometry_for_output(output_size, transform).physical;
-    x >= physical.left as f32
-        && y >= physical.top as f32
-        && x < (physical.left + physical.width) as f32
-        && y < (physical.top + physical.height) as f32
+    let geometry = overlay_geometry_for_output(output_size, transform);
+    (0..geometry.interactive_count).any(|index| {
+        let physical = geometry.interactive[index];
+        x >= physical.left as f32
+            && y >= physical.top as f32
+            && x < (physical.left + physical.width) as f32
+            && y < (physical.top + physical.height) as f32
+    })
 }
 
 /// Returns true if a point in the panel framebuffer (the touch mapping space) is inside
@@ -301,12 +462,30 @@ pub(crate) fn overlay_contains_in_scanout(
     x: f32,
     y: f32,
 ) -> bool {
-    let geometry = overlay_geometry_for_output(output_size, transform);
-    let (left, top) = geometry.scanout_origin;
-    x >= left as f32
-        && y >= top as f32
-        && x < (left + geometry.physical.width) as f32
-        && y < (top + geometry.physical.height) as f32
+    overlay_contains_in_scanout_for_layout(
+        output_size,
+        transform,
+        UiOverlayLayout::vehicle_status(),
+        x,
+        y,
+    )
+}
+
+pub(crate) fn overlay_contains_in_scanout_for_layout(
+    output_size: (usize, usize),
+    transform: OutputTransform,
+    layout: UiOverlayLayout,
+    x: f32,
+    y: f32,
+) -> bool {
+    let geometry = overlay_geometry_for_layout(output_size, transform, layout);
+    (0..geometry.interactive_count).any(|index| {
+        let region = geometry.interactive_scanout[index];
+        x >= region.left as f32
+            && y >= region.top as f32
+            && x < (region.left + region.width) as f32
+            && y < (region.top + region.height) as f32
+    })
 }
 
 /// One premultiplied RGBA pixel read from a rendered overlay.
@@ -937,7 +1116,7 @@ impl DrmDevice {
             id: config.id.clone(),
             ui_profile,
             ui_only: config.ui_only,
-            ui_debug_overlay: config.ui_only && config.ui_debug_overlay,
+            ui_debug_overlay: config.ui_debug_overlay,
             transform: OutputTransform::new(rotation),
             touch_rotation: config.touch_rotation,
             front,
@@ -1056,6 +1235,7 @@ impl DrmDevice {
                     self.transform,
                     self.touch_rotation,
                     self.ui_debug_overlay,
+                    UiOverlayLayout::for_profile(self.ui_profile),
                 );
             }
             target.fb_id
@@ -1164,6 +1344,7 @@ impl DrmDevice {
                 self.transform,
                 self.touch_rotation,
                 self.ui_debug_overlay,
+                UiOverlayLayout::for_profile(self.ui_profile),
             );
             target.fb_id
         };
@@ -1303,6 +1484,9 @@ static UI_OUTPUTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::ne
 #[cfg(feature = "slint-ui")]
 static UI_INPUT: LazyLock<Mutex<HashMap<String, VecDeque<QueuedUiPointer>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(feature = "slint-ui")]
+static UI_CLICK_STATES: LazyLock<Mutex<HashMap<String, crate::ui_engine::ClickState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(feature = "slint-ui")]
 #[derive(Clone, Copy, Debug)]
@@ -1333,6 +1517,9 @@ fn clear_ui_state() {
     }
     if let Ok(mut input) = UI_INPUT.lock() {
         input.clear();
+    }
+    if let Ok(mut click_states) = UI_CLICK_STATES.lock() {
+        click_states.clear();
     }
 }
 
@@ -1373,16 +1560,52 @@ pub fn ui_enabled_for(id: &str) -> bool {
 #[cfg(feature = "slint-ui")]
 pub fn queue_ui_pointer(id: &str, event: crate::ui_engine::UiPointerEvent) {
     let generation = UI_GENERATION.load(Ordering::Acquire);
-    if let Ok(mut input) = UI_INPUT.lock() {
-        let queued = QueuedUiPointer { generation, event };
-        if let Some(events) = input.get_mut(id) {
-            events.push_back(queued);
+    let Ok(mut input) = UI_INPUT.lock() else {
+        return;
+    };
+    let (before_down, before_count, incremented, after_down, after_count) =
+        if let Ok(mut click_states) = UI_CLICK_STATES.lock() {
+            let state = click_states.entry(id.to_string()).or_default();
+            let before = (state.down(), state.count());
+            let incremented = state.completed_click(event.action);
+            let after = (state.down(), state.count());
+            (before.0, before.1, incremented, after.0, after.1)
         } else {
-            let mut events = VecDeque::new();
-            events.push_back(queued);
-            input.insert(id.to_string(), events);
-        }
+            (false, 0, false, false, 0)
+        };
+    debug!(
+        "{} output {} local UI {:?} accepted=true panel=({:.1}, {:.1}) overlay=({:.1}, {:.1}) \
+         state_before=(down={}, count={}) state_after=(down={}, count={}) incremented={}",
+        NAME,
+        id,
+        event.action,
+        event.panel_x,
+        event.panel_y,
+        event.x,
+        event.y,
+        before_down,
+        before_count,
+        after_down,
+        after_count,
+        incremented
+    );
+    let queued = QueuedUiPointer { generation, event };
+    if let Some(events) = input.get_mut(id) {
+        events.push_back(queued);
+    } else {
+        let mut events = VecDeque::new();
+        events.push_back(queued);
+        input.insert(id.to_string(), events);
     }
+}
+
+#[cfg(feature = "slint-ui")]
+fn ui_click_count(id: &str) -> i32 {
+    UI_CLICK_STATES
+        .lock()
+        .ok()
+        .and_then(|states| states.get(id).map(crate::ui_engine::ClickState::count))
+        .unwrap_or(0)
 }
 
 #[cfg(feature = "slint-ui")]
@@ -1395,6 +1618,7 @@ fn render_and_composite_ui(
     transform: OutputTransform,
     touch_rotation: u16,
     debug_overlay: bool,
+    layout: UiOverlayLayout,
 ) {
     let generation = UI_GENERATION.load(Ordering::Acquire);
     let events: Vec<crate::ui_engine::UiPointerEvent> = UI_INPUT
@@ -1420,8 +1644,23 @@ fn render_and_composite_ui(
         }
         let state = overlays.entry(id.to_string()).or_insert_with(|| {
             let (overlay_width, overlay_height) = overlay_size_for_output(width, height);
-            let engine =
-                crate::ui_engine::UiEngine::new(overlay_width as u32, overlay_height as u32);
+            let geometry = overlay_geometry_for_layout((width, height), transform, layout);
+            let region = geometry.interactive_scanout[0];
+            let logical_size = (height, width);
+            let logical_card = (
+                logical_size
+                    .0
+                    .saturating_sub(region.top.saturating_add(region.height)),
+                region.left,
+                layout.logical_size.0.saturating_sub(24),
+                layout.logical_size.1.saturating_sub(24),
+            );
+            let engine = crate::ui_engine::UiEngine::new_with_surface(
+                overlay_width as u32,
+                overlay_height as u32,
+                logical_size,
+                logical_card,
+            );
             if let Err(err) = &engine {
                 warn!(
                     "{} output {}: failed to create the Slint UI: {}",
@@ -1439,16 +1678,16 @@ fn render_and_composite_ui(
             return;
         };
         for event in events {
-            if let Err(err) = engine
-                .overlay()
-                .dispatch_pointer(event.x, event.y, event.action)
-            {
+            if let Err(err) = engine.overlay_mut().dispatch_pointer_event(&event) {
                 debug!(
                     "{} output {}: Slint UI ignored a pointer event: {}",
                     NAME, id, err
                 );
             }
         }
+        engine
+            .overlay_mut()
+            .set_click_count(ui_click_count(id), "render");
         if debug_overlay {
             let debug = state
                 .last_pointer
@@ -1479,10 +1718,7 @@ fn render_and_composite_ui(
         let source_size = (frame.width as usize, frame.height as usize);
         let pixels = &frame.pixels;
         let geometry = overlay_geometry_for_output((width, height), transform);
-        debug_assert_eq!(
-            source_size,
-            (geometry.physical.width, geometry.physical.height)
-        );
+        debug_assert_eq!(source_size, overlay_size_for_output(width, height));
         composite_premultiplied_overlay(
             dst,
             pitch,
@@ -1877,32 +2113,91 @@ mod tests {
     }
 
     #[test]
-    fn overlay_rectangle_is_at_the_left_bottom() {
+    fn overlay_layout_is_full_surface_with_right_top_interactive_child() {
         let output = (400, 1280);
-        let size = overlay_size_for_output(output.0, output.1);
-        assert_eq!(size, UI_OVERLAY_SIZE);
-        let geometry = overlay_geometry_for_output(output, OutputTransform::new(270));
-        let rendered_rect = geometry.physical;
-        let touch_hitbox_rect =
-            overlay_geometry_for_output(output, OutputTransform::new(270)).physical;
-        assert_eq!(rendered_rect, rect(0, 860, 132, 420));
-        assert_eq!(rendered_rect, touch_hitbox_rect);
-        assert_eq!(geometry.scanout_origin, (268, 860));
         let transform = OutputTransform::new(270);
-        assert!(overlay_contains_for_output(output, transform, 0.0, 860.0));
+        assert_eq!(overlay_size_for_output(output.0, output.1), output);
+        let geometry = overlay_geometry_for_output(output, transform);
+        // The 400x1280 scanout is rotated into a 1280x400 physical panel.
+        assert_eq!(geometry.physical, rect(0, 0, 1280, 400));
+        assert_eq!(geometry.interactive[0], rect(884, 0, 396, 108));
+        assert_eq!(geometry.interactive_scanout[0], rect(0, 0, 108, 396));
+        assert_eq!(geometry.interactive_count, 1);
         assert!(overlay_contains_for_output(
-            output, transform, 131.9, 1279.9
+            output, transform, 1279.0, 107.0
         ));
         assert!(!overlay_contains_for_output(
-            output, transform, 132.0, 860.0
+            output, transform, 1280.0, 107.0
         ));
-        assert!(!overlay_contains_for_output(output, transform, 0.0, 859.9));
-        assert!(!overlay_contains_for_output(output, transform, 399.9, 0.0));
-        assert!(overlay_contains_in_scanout(output, transform, 268.0, 860.0));
-        assert!(overlay_contains_in_scanout(
-            output, transform, 399.9, 1279.9
+        assert!(!overlay_contains_for_output(
+            output, transform, 1279.0, 108.0
         ));
-        assert!(!overlay_contains_in_scanout(output, transform, 0.0, 860.0));
+        assert!(!overlay_contains_for_output(output, transform, 883.9, 0.0));
+        assert!(overlay_contains_in_scanout(output, transform, 107.0, 395.0));
+        assert!(!overlay_contains_in_scanout(
+            output, transform, 108.0, 395.0
+        ));
+        assert!(!overlay_contains_in_scanout(
+            output, transform, 107.0, 396.0
+        ));
+    }
+
+    #[test]
+    fn overlay_layout_supports_multiple_anchored_children() {
+        let layout = UiOverlayLayout {
+            logical_size: VEHICLE_STATUS_LOGICAL_SIZE,
+            regions: [
+                UiOverlayRegion {
+                    size: (396, 108),
+                    anchor: UiOverlayAnchor::RightTop,
+                },
+                UiOverlayRegion {
+                    size: (200, 80),
+                    anchor: UiOverlayAnchor::LeftBottom,
+                },
+            ],
+            region_count: 2,
+        };
+        let geometry = overlay_geometry_for_layout((400, 1280), OutputTransform::new(270), layout);
+        assert_eq!(geometry.interactive[0], rect(884, 0, 396, 108));
+        assert_eq!(geometry.interactive[1], rect(0, 320, 200, 80));
+        assert_eq!(geometry.interactive_count, 2);
+        assert!(!overlay_contains_for_output(
+            (400, 1280),
+            OutputTransform::new(270),
+            100.0,
+            100.0
+        ));
+    }
+
+    #[cfg(feature = "slint-ui")]
+    #[test]
+    fn local_ui_click_state_survives_render_lifecycle() {
+        let id = "click-state-lifecycle-test";
+        UI_CLICK_STATES.lock().unwrap().remove(id);
+        UI_INPUT.lock().unwrap().remove(id);
+        let event = |action| crate::ui_engine::UiPointerEvent {
+            x: 8.0,
+            y: 12.0,
+            action,
+            panel_x: 268.0,
+            panel_y: 12.0,
+            raw_x: 0,
+            raw_y: 0,
+            display_x: 0,
+            display_y: 0,
+        };
+
+        queue_ui_pointer(id, event(crate::ui_engine::UiPointerAction::Down));
+        assert_eq!(ui_click_count(id), 0);
+        queue_ui_pointer(id, event(crate::ui_engine::UiPointerAction::Up));
+        assert_eq!(ui_click_count(id), 1);
+        queue_ui_pointer(id, event(crate::ui_engine::UiPointerAction::Down));
+        queue_ui_pointer(id, event(crate::ui_engine::UiPointerAction::Up));
+        assert_eq!(ui_click_count(id), 2);
+
+        UI_CLICK_STATES.lock().unwrap().remove(id);
+        UI_INPUT.lock().unwrap().remove(id);
     }
 
     #[test]
