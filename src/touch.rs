@@ -510,11 +510,17 @@ fn run_device(
                     PointerAction::ACTION_MOVED => crate::ui_engine::UiPointerAction::Move,
                     _ => crate::ui_engine::UiPointerAction::Up,
                 };
+                let (ui_x, ui_y) = crate::drm_output::scanout_to_physical(
+                    transform.screen_size,
+                    transform.output_transform,
+                    overlay_x,
+                    overlay_y,
+                );
                 crate::drm_output::queue_ui_pointer(
                     output_id,
                     crate::ui_engine::UiPointerEvent {
-                        x: overlay_x,
-                        y: overlay_y,
+                        x: ui_x,
+                        y: ui_y,
                         action,
                         panel_x,
                         panel_y,

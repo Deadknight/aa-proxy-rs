@@ -298,6 +298,74 @@ fn map_physical_to_scanout(
     }
 }
 
+/// Maps scanout coordinates back into the physical orientation used by the Slint surface.
+pub(crate) fn scanout_to_physical(
+    output_size: (usize, usize),
+    transform: OutputTransform,
+    x: f32,
+    y: f32,
+) -> (f32, f32) {
+    let (physical_width, physical_height) = physical_size_for_output(output_size, transform);
+    let output_width = output_size.0.max(1) as f32;
+    let output_height = output_size.1.max(1) as f32;
+    let physical_width = physical_width.max(1) as f32;
+    let physical_height = physical_height.max(1) as f32;
+    let x = x.clamp(0.0, output_width - 1.0);
+    let y = y.clamp(0.0, output_height - 1.0);
+    match transform.rotation() {
+        90 => (
+            (y * physical_width / output_height).min(physical_width - 1.0),
+            ((output_width - 1.0 - x) * physical_height / output_width).min(physical_height - 1.0),
+        ),
+        180 => (
+            (physical_width - 1.0 - x).max(0.0),
+            (physical_height - 1.0 - y).max(0.0),
+        ),
+        270 => (
+            ((output_height - 1.0 - y) * physical_width / output_height).min(physical_width - 1.0),
+            (x * physical_height / output_width).min(physical_height - 1.0),
+        ),
+        _ => (x.min(physical_width - 1.0), y.min(physical_height - 1.0)),
+    }
+}
+
+fn scanout_pixel_to_physical(
+    output_size: (usize, usize),
+    transform: OutputTransform,
+    x: usize,
+    y: usize,
+) -> (usize, usize) {
+    let (physical_width, physical_height) = physical_size_for_output(output_size, transform);
+    let output_width = output_size.0.max(1);
+    let output_height = output_size.1.max(1);
+    let x = x.min(output_width.saturating_sub(1));
+    let y = y.min(output_height.saturating_sub(1));
+    match transform.rotation() {
+        90 => (
+            y.saturating_mul(physical_width) / output_height,
+            (output_width.saturating_sub(1).saturating_sub(x)).saturating_mul(physical_height)
+                / output_width,
+        ),
+        180 => (
+            physical_width
+                .saturating_sub(1)
+                .saturating_sub(x.min(physical_width.saturating_sub(1))),
+            physical_height
+                .saturating_sub(1)
+                .saturating_sub(y.min(physical_height.saturating_sub(1))),
+        ),
+        270 => (
+            (output_height.saturating_sub(1).saturating_sub(y)).saturating_mul(physical_width)
+                / output_height,
+            x.saturating_mul(physical_height) / output_width,
+        ),
+        _ => (
+            x.min(physical_width.saturating_sub(1)),
+            y.min(physical_height.saturating_sub(1)),
+        ),
+    }
+}
+
 /// Derives full-surface geometry and child hit regions from the Slint-native layout tree.
 pub(crate) fn overlay_geometry_for_layout(
     output_size: (usize, usize),
@@ -1609,8 +1677,12 @@ fn render_and_composite_ui(
                 let _ = (wasm_state, wasm_guest);
                 None
             };
+            let physical_size = physical_size_for_output((width, height), transform);
             let engine = wasm.as_ref().and_then(|_| {
-                match crate::ui_engine::WasmUiEngine::new(width as u32, height as u32) {
+                match crate::ui_engine::WasmUiEngine::new(
+                    physical_size.0 as u32,
+                    physical_size.1 as u32,
+                ) {
                     Ok(engine) => Some(engine),
                     Err(err) => {
                         warn!(
@@ -1703,7 +1775,8 @@ fn render_and_composite_ui(
             return;
         };
         let active_layout = UiOverlayLayout::from_model(layout);
-        engine.set_layout(&active_layout.model, (width, height));
+        let physical_size = physical_size_for_output((width, height), transform);
+        engine.set_layout(&active_layout.model, physical_size);
         if let Ok(mut layouts) = UI_LAYOUTS.lock() {
             layouts.insert(id.to_string(), active_layout);
         }
@@ -1719,15 +1792,17 @@ fn render_and_composite_ui(
                 .and_then(|layouts| layouts.get(id).cloned())
                 .unwrap_or_else(UiOverlayLayout::empty),
         );
-        debug_assert_eq!(source_size, overlay_size_for_output(width, height));
+        debug_assert_eq!(source_size, physical_size);
         composite_premultiplied_overlay(
             dst,
             pitch,
             (width, height),
             geometry.scanout_origin,
-            source_size,
+            (width, height),
             |x, y| {
-                let pixel = pixels[y * source_size.0 + x];
+                let (source_x, source_y) =
+                    scanout_pixel_to_physical((width, height), transform, x, y);
+                let pixel = pixels[source_y * source_size.0 + source_x];
                 PremultipliedRgba {
                     red: pixel.red,
                     green: pixel.green,
@@ -2075,6 +2150,40 @@ mod tests {
                     _ => (739, 559),
                 }
             );
+        }
+    }
+
+    #[test]
+    fn scanout_to_physical_round_trips_surface_corners() {
+        for rotation in [0, 90, 180, 270] {
+            let output = (400, 1280);
+            let transform = OutputTransform::new(rotation);
+            let physical = physical_size_for_output(output, transform);
+            for (x, y) in [
+                (0.0, 0.0),
+                ((output.0 - 1) as f32, 0.0),
+                (0.0, (output.1 - 1) as f32),
+                ((output.0 - 1) as f32, (output.1 - 1) as f32),
+            ] {
+                let (physical_x, physical_y) = scanout_to_physical(output, transform, x, y);
+                let (scanout_x, scanout_y) = match rotation {
+                    90 => (
+                        (output.0 - 1) as f32 - physical_y * output.0 as f32 / physical.1 as f32,
+                        physical_x * output.1 as f32 / physical.0 as f32,
+                    ),
+                    180 => (
+                        (physical.0 - 1) as f32 - physical_x,
+                        (physical.1 - 1) as f32 - physical_y,
+                    ),
+                    270 => (
+                        physical_y * output.0 as f32 / physical.1 as f32,
+                        (output.1 - 1) as f32 - physical_x * output.1 as f32 / physical.0 as f32,
+                    ),
+                    _ => (physical_x, physical_y),
+                };
+                assert!((scanout_x - x).abs() < 0.01);
+                assert!((scanout_y - y).abs() < 0.01);
+            }
         }
     }
 
