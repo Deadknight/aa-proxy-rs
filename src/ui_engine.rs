@@ -151,6 +151,10 @@ impl ClickState {
         }
     }
 
+    pub(crate) fn down(&self) -> bool {
+        self.down
+    }
+
     pub(crate) fn count(&self) -> i32 {
         self.count
     }

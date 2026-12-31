@@ -10,6 +10,10 @@ fn default_true() -> bool {
     true
 }
 
+fn path_buf_is_empty(path: &PathBuf) -> bool {
+    path.as_os_str().is_empty()
+}
+
 fn default_display_type() -> DisplayType {
     DisplayType::DISPLAY_TYPE_AUXILIARY
 }
@@ -234,7 +238,7 @@ pub struct DrmOutputProfile {
     #[serde(default)]
     pub ui_wasm_state: bool,
     /// Component path used when `ui_wasm_state` is enabled.
-    #[serde(default, skip_serializing_if = "PathBuf::is_empty")]
+    #[serde(default, skip_serializing_if = "path_buf_is_empty")]
     pub ui_wasm_guest: PathBuf,
 }
 
