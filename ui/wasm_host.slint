@@ -1,41 +1,160 @@
-import { HorizontalBox } from "std-widgets.slint";
+import {
+    Button, CheckBox, ComboBox, HorizontalBox, LineEdit, ListView, ScrollView,
+    Slider, SpinBox, Switch, TextEdit, VerticalBox,
+} from "std-widgets.slint";
 
 export struct WasmLayoutItem {
+    id: string,
+    left: length,
+    top: length,
     text: string,
+    kind: string,
     preferred-width: length,
     preferred-height: length,
     horizontal-stretch: float,
     vertical-stretch: float,
     interactive: bool,
+    visible: bool,
+    enabled: bool,
+    checked: bool,
+    value: float,
+    minimum: float,
+    maximum: float,
+    step: float,
+    integer-minimum: int,
+    integer-maximum: int,
+    integer-step: int,
+    current-index: int,
+    model: [string],
+    path-commands: string,
+    fill: color,
+    stroke: color,
+    stroke-width: length,
 }
 
-// Generic host surface. The WASM model is flattened into these native Slint
-// layout items by the host; no native vehicle-specific profile is provided.
+component WasmTextEdit inherits TextEdit {}
+component WasmComboBox inherits ComboBox {}
+
+// Generic host surface. WASM supplies the tree and properties; the host only
+// instantiates Slint primitives/widgets and keeps the root transparent.
 export component WasmHost inherits Window {
+    callback widget-event(id: string, event: string, text: string, value: float, checked: bool);
     background: transparent;
     in property <[WasmLayoutItem]> items;
 
-    HorizontalBox {
-        width: parent.width;
-        height: parent.height;
-        spacing: 0px;
+    for item in root.items: Rectangle {
+        x: item.left;
+        y: item.top;
+        width: item.preferred-width;
+        height: item.preferred-height;
+        visible: item.visible;
+        background: item.fill;
 
-        for item in root.items: Rectangle {
-            preferred-width: item.preferred-width;
-            preferred-height: item.preferred-height;
-            horizontal-stretch: item.horizontal-stretch;
-            vertical-stretch: item.vertical-stretch;
-            background: transparent;
-
-            Text {
-                width: parent.width;
-                height: parent.height;
-                text: item.text;
-                color: #f5faff;
-                horizontal-alignment: left;
-                vertical-alignment: center;
-                overflow: elide;
-            }
+        if item.kind == "Text" || (item.kind == "Rectangle" && item.text != ""): Text {
+            width: parent.width;
+            height: parent.height;
+            text: item.text;
+            color: item.stroke;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            overflow: elide;
         }
+
+        if item.kind == "Button": button := Button {
+            width: parent.width;
+            height: parent.height;
+            text: item.text;
+            enabled: item.enabled;
+            checkable: true;
+            checked: item.checked;
+            clicked => { root.widget-event(item.id, "clicked", "", 0, button.checked); }
+        }
+
+        if item.kind == "CheckBox": checkbox := CheckBox {
+            width: parent.width;
+            height: parent.height;
+            text: item.text;
+            enabled: item.enabled;
+            checked: item.checked;
+            toggled => { root.widget-event(item.id, "toggled", "", 0, checkbox.checked); }
+        }
+
+        if item.kind == "Switch": switch := Switch {
+            width: parent.width;
+            height: parent.height;
+            text: item.text;
+            enabled: item.enabled;
+            checked: item.checked;
+            toggled => { root.widget-event(item.id, "toggled", "", 0, switch.checked); }
+        }
+
+        if item.kind == "ComboBox": combo := WasmComboBox {
+            width: parent.width;
+            height: parent.height;
+            enabled: item.enabled;
+            model: item.model;
+            current-index: item.current-index;
+            selected => { root.widget-event(item.id, "selected", combo.current-value, combo.current-index, false); }
+        }
+        if item.kind == "Slider": slider := Slider {
+            width: parent.width;
+            height: parent.height;
+            enabled: item.enabled;
+            minimum: item.minimum;
+            maximum: item.maximum;
+            step: item.step;
+            value: item.value;
+            changed => { root.widget-event(item.id, "changed", "", slider.value, false); }
+            released => { root.widget-event(item.id, "released", "", slider.value, false); }
+        }
+        if item.kind == "SpinBox": spinbox := SpinBox {
+            width: parent.width;
+            height: parent.height;
+            enabled: item.enabled;
+            minimum: item.integer-minimum;
+            maximum: item.integer-maximum;
+            step-size: item.integer-step;
+            value: item.current-index;
+            edited => { root.widget-event(item.id, "edited", "", spinbox.value, false); }
+        }
+        if item.kind == "LineEdit": lineedit := LineEdit {
+            width: parent.width;
+            height: parent.height;
+            enabled: item.enabled;
+            text: item.text;
+            edited => { root.widget-event(item.id, "edited", lineedit.text, 0, false); }
+            accepted => { root.widget-event(item.id, "accepted", lineedit.text, 0, false); }
+        }
+        if item.kind == "TextEdit": textedit := WasmTextEdit {
+            width: parent.width;
+            height: parent.height;
+            enabled: item.enabled;
+            text: item.text;
+            edited => { root.widget-event(item.id, "edited", textedit.text, 0, false); }
+        }
+        if item.kind == "Image": Image {
+            width: parent.width;
+            height: parent.height;
+        }
+
+        if item.kind == "TouchArea": toucharea := TouchArea {
+            width: parent.width;
+            height: parent.height;
+            enabled: item.enabled;
+            clicked => { root.widget-event(item.id, "clicked", "", 0, false); }
+        }
+
+        if item.kind == "ScrollView": ScrollView {
+            width: parent.width;
+            height: parent.height;
+        }
+
+        if item.kind == "ListView": ListView {
+            width: parent.width;
+            height: parent.height;
+        }
+
+        // Slint 1.13's software renderer does not support Path items.
+        // Path nodes remain protocol-visible but are intentionally transparent.
     }
 }

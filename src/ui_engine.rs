@@ -7,8 +7,8 @@
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
 };
-use slint::platform::{Platform, PlatformError, WindowAdapter};
-use slint::{ComponentHandle, ModelRc, PhysicalSize, VecModel};
+use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, VecModel};
 use std::cell::{OnceCell, RefCell};
 use std::fmt;
 use std::rc::Rc;
@@ -162,12 +162,54 @@ impl ClickState {
 
 /// Generic Slint host driven by a guest-owned [`crate::ui_layout::LayoutTree`].
 /// The root `Window` fills the output and the guest's item tree is rendered by Slint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiWidgetEvent {
+    pub id: String,
+    pub event: String,
+    pub text: String,
+    pub value: f32,
+    pub checked: bool,
+}
+
 pub struct WasmUiEngine {
     ui: WasmHost,
     window: Rc<MinimalSoftwareWindow>,
     width: u32,
     pixels: Vec<PremultipliedRgbaColor>,
     frame: RenderedOverlay,
+    widget_events: Rc<RefCell<Vec<UiWidgetEvent>>>,
+}
+
+fn layout_element_name(element: crate::ui_layout::LayoutElement) -> &'static str {
+    match element {
+        crate::ui_layout::LayoutElement::Window => "Window",
+        crate::ui_layout::LayoutElement::HorizontalBox => "HorizontalBox",
+        crate::ui_layout::LayoutElement::VerticalBox => "VerticalBox",
+        crate::ui_layout::LayoutElement::Rectangle => "Rectangle",
+        crate::ui_layout::LayoutElement::Text => "Text",
+        crate::ui_layout::LayoutElement::Stretch => "Stretch",
+        crate::ui_layout::LayoutElement::Button => "Button",
+        crate::ui_layout::LayoutElement::CheckBox => "CheckBox",
+        crate::ui_layout::LayoutElement::Switch => "Switch",
+        crate::ui_layout::LayoutElement::ComboBox => "ComboBox",
+        crate::ui_layout::LayoutElement::Slider => "Slider",
+        crate::ui_layout::LayoutElement::SpinBox => "SpinBox",
+        crate::ui_layout::LayoutElement::LineEdit => "LineEdit",
+        crate::ui_layout::LayoutElement::TextEdit => "TextEdit",
+        crate::ui_layout::LayoutElement::Image => "Image",
+        crate::ui_layout::LayoutElement::TouchArea => "TouchArea",
+        crate::ui_layout::LayoutElement::ScrollView => "ScrollView",
+        crate::ui_layout::LayoutElement::ListView => "ListView",
+        crate::ui_layout::LayoutElement::Path => "Path",
+    }
+}
+
+fn color(value: [u8; 4]) -> slint::Color {
+    slint::Color::from_argb_u8(value[3], value[0], value[1], value[2])
+}
+
+fn sort_render_placements(placements: &mut [crate::ui_layout::LayoutPlacement]) {
+    placements.sort_by_key(|placement| placement.z_index);
 }
 
 impl WasmUiEngine {
@@ -186,6 +228,17 @@ impl WasmUiEngine {
         window.set_size(PhysicalSize::new(width, height));
         ui.show()
             .map_err(|err| UiError::Component(err.to_string()))?;
+        let widget_events = Rc::new(RefCell::new(Vec::new()));
+        let widget_events_for_callback = widget_events.clone();
+        ui.on_widget_event(move |id, event, text, value, checked| {
+            widget_events_for_callback.borrow_mut().push(UiWidgetEvent {
+                id: id.to_string(),
+                event: event.to_string(),
+                text: text.to_string(),
+                value,
+                checked,
+            });
+        });
         Ok(Self {
             ui,
             window,
@@ -196,25 +249,34 @@ impl WasmUiEngine {
                 height,
                 pixels: vec![PremultipliedRgbaColor::default(); pixel_count],
             },
+            widget_events,
         })
     }
 
     pub fn set_layout(&self, layout: &crate::ui_layout::LayoutTree, output: (usize, usize)) {
-        let snapshot = layout.layout(output);
-        let items = snapshot
-            .placements
+        let root_id = layout.root().id.as_str();
+        let mut placements = layout.layout(output).placements;
+        // Slint paints repeated `for` items in model order. Keep the guest's
+        // placement order within each layer, but ensure higher z-index content
+        // is painted after lower layers (for example Text over a Rectangle).
+        sort_render_placements(&mut placements);
+        let items = placements
             .into_iter()
             .filter(|placement| {
-                !matches!(
-                    placement.element,
-                    crate::ui_layout::LayoutElement::Window
-                        | crate::ui_layout::LayoutElement::HorizontalBox
-                        | crate::ui_layout::LayoutElement::VerticalBox
-                )
+                placement.id != root_id
+                    && !matches!(
+                        placement.element,
+                        crate::ui_layout::LayoutElement::HorizontalBox
+                            | crate::ui_layout::LayoutElement::VerticalBox
+                    )
             })
             .map(|placement| {
                 let mut item = WasmLayoutItem::default();
+                item.id = placement.id.as_str().into();
+                item.left = placement.rect.left;
+                item.top = placement.rect.top;
                 item.text = placement.text.unwrap_or_default().as_str().into();
+                item.kind = layout_element_name(placement.element).into();
                 item.preferred_width = placement.rect.width;
                 item.preferred_height = placement.rect.height;
                 item.horizontal_stretch =
@@ -230,10 +292,63 @@ impl WasmUiEngine {
                         0.0
                     };
                 item.interactive = placement.interactive;
+                item.visible = placement.properties.visible.unwrap_or(true);
+                item.enabled = placement.properties.enabled.unwrap_or(true);
+                item.checked = placement.properties.checked.unwrap_or(false);
+                item.value = placement.properties.value.unwrap_or(0.0);
+                item.minimum = placement.properties.minimum.unwrap_or(0.0);
+                item.maximum = placement.properties.maximum.unwrap_or(1.0);
+                item.step = placement.properties.step.unwrap_or(0.1);
+                item.integer_minimum = placement.properties.minimum.unwrap_or(0.0) as i32;
+                item.integer_maximum = placement.properties.maximum.unwrap_or(100.0) as i32;
+                item.integer_step = placement.properties.step.unwrap_or(1.0) as i32;
+                item.current_index = placement.properties.current_index.unwrap_or(0);
+                item.model = ModelRc::new(VecModel::from(
+                    placement
+                        .properties
+                        .items
+                        .iter()
+                        .map(|item| item.as_str().into())
+                        .collect::<Vec<slint::SharedString>>(),
+                ));
+                item.path_commands = placement
+                    .properties
+                    .path_commands
+                    .unwrap_or_default()
+                    .into();
+                let default_fill =
+                    if placement.element == crate::ui_layout::LayoutElement::Rectangle {
+                        [37, 54, 74, 255]
+                    } else {
+                        [0, 0, 0, 0]
+                    };
+                item.fill = color(placement.properties.fill.unwrap_or(default_fill));
+                item.stroke = color(placement.properties.stroke.unwrap_or([245, 250, 255, 255]));
+                item.stroke_width = placement.properties.stroke_width.unwrap_or(0.0);
                 item
             })
             .collect::<Vec<_>>();
         self.ui.set_items(ModelRc::new(VecModel::from(items)));
+    }
+
+    pub fn dispatch_pointer(&self, event: &UiPointerEvent) {
+        let position = LogicalPosition::new(event.x, event.y);
+        let event = match event.action {
+            UiPointerAction::Down => WindowEvent::PointerPressed {
+                position,
+                button: slint::platform::PointerEventButton::Left,
+            },
+            UiPointerAction::Move => WindowEvent::PointerMoved { position },
+            UiPointerAction::Up => WindowEvent::PointerReleased {
+                position,
+                button: slint::platform::PointerEventButton::Left,
+            },
+        };
+        self.ui.window().dispatch_event(event);
+    }
+
+    pub fn drain_widget_events(&self) -> Vec<UiWidgetEvent> {
+        std::mem::take(&mut *self.widget_events.borrow_mut())
     }
 
     pub fn render(&mut self) -> &RenderedOverlay {
@@ -268,6 +383,7 @@ mod tests {
                 interactive: false,
                 z_index: 0,
                 text: Some("guest".into()),
+                properties: crate::ui_layout::LayoutProperties::default(),
             },
         ])
         .expect("valid guest layout");
@@ -289,6 +405,96 @@ mod tests {
             assert_eq!(state.count(), expected);
             assert!(!state.completed_click(UiPointerAction::Up));
         }
+    }
+    #[test]
+    fn renders_rectangles_at_guest_positions_with_visible_background() {
+        let mut engine = WasmUiEngine::new(100, 40).expect("create offscreen Slint host");
+        let mut row = LayoutNode {
+            id: "row".into(),
+            parent: Some("root".into()),
+            order: 0,
+            element: LayoutElement::HorizontalBox,
+            preferred_width: None,
+            preferred_height: None,
+            horizontal_stretch: 1.0,
+            vertical_stretch: 1.0,
+            interactive: false,
+            z_index: 0,
+            text: None,
+            properties: crate::ui_layout::LayoutProperties::default(),
+        };
+        row.vertical_stretch = 1.0;
+        let mut spacer = LayoutNode::stretch("spacer", "row", 0);
+        spacer.horizontal_stretch = 1.0;
+        let card = LayoutNode {
+            id: "card".into(),
+            parent: Some("row".into()),
+            order: 1,
+            element: LayoutElement::Rectangle,
+            preferred_width: Some(30.0),
+            preferred_height: Some(40.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 1,
+            text: Some("card".into()),
+            properties: crate::ui_layout::LayoutProperties::default(),
+        };
+        let layout = LayoutTree::new(vec![LayoutNode::window("root"), row, spacer, card])
+            .expect("valid guest layout");
+
+        engine.set_layout(&layout, (100, 40));
+        let snapshot = layout.layout((100, 40));
+        let card = snapshot
+            .placements
+            .iter()
+            .find(|placement| placement.id == "card")
+            .expect("card placement");
+        assert_eq!(card.rect.left, 70.0);
+        assert_eq!(card.rect.top, 0.0);
+
+        let frame = engine.render();
+        assert_eq!(frame.pixels[10 * 100 + 10].alpha, 0);
+        assert!(frame.pixels[10 * 100 + 75].alpha > 0);
+        assert!(
+            frame.pixels.iter().any(|pixel| pixel.alpha > 0
+                && pixel.red > 180
+                && pixel.green > 180
+                && pixel.blue > 180),
+            "Rectangle text must remain visible above its background"
+        );
+    }
+
+    #[test]
+    fn higher_z_index_placements_paint_after_lower_layers() {
+        let mut placements = vec![
+            crate::ui_layout::LayoutPlacement {
+                id: "text".into(),
+                element: LayoutElement::Text,
+                rect: crate::ui_layout::LayoutRect::default(),
+                interactive: false,
+                z_index: 5,
+                text: Some("Vehicle status".into()),
+                properties: crate::ui_layout::LayoutProperties::default(),
+            },
+            crate::ui_layout::LayoutPlacement {
+                id: "card".into(),
+                element: LayoutElement::Rectangle,
+                rect: crate::ui_layout::LayoutRect::default(),
+                interactive: false,
+                z_index: 0,
+                text: None,
+                properties: crate::ui_layout::LayoutProperties::default(),
+            },
+        ];
+        sort_render_placements(&mut placements);
+        assert_eq!(
+            placements
+                .iter()
+                .map(|placement| placement.id.as_str())
+                .collect::<Vec<_>>(),
+            ["card", "text"]
+        );
     }
 
     #[test]

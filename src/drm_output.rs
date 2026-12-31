@@ -1737,6 +1737,22 @@ fn render_and_composite_ui(
                     failed = true;
                     break;
                 }
+                if let Some(engine) = state.engine.as_ref() {
+                    engine.dispatch_pointer(&event);
+                    for widget_event in engine.drain_widget_events() {
+                        if let Err(err) = script.on_widget_event(&widget_event) {
+                            warn!(
+                                "{} output {}: UI WASM widget event handler failed: {}; overlay disabled",
+                                NAME, id, err
+                            );
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    break;
+                }
             }
             if !failed {
                 if let Err(err) = script.on_tick(state.wasm_tick) {
@@ -2262,6 +2278,7 @@ mod tests {
             interactive: false,
             z_index: 0,
             text: None,
+            properties: crate::ui_layout::LayoutProperties::default(),
         };
         row.horizontal_stretch = 1.0;
         let mut spacer = LayoutNode::stretch("spacer", "row", 0);
@@ -2278,6 +2295,7 @@ mod tests {
             interactive: true,
             z_index: 1,
             text: None,
+            properties: crate::ui_layout::LayoutProperties::default(),
         };
         button.interactive = true;
         let layout = UiOverlayLayout::from_model(

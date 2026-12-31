@@ -1,10 +1,9 @@
 //! Slint-native layout model shared by WASM guests and the native host.
 //!
-//! The guest supplies an element tree (`Window`, `HorizontalBox`, `VerticalBox`,
-//! `Rectangle`, `Text`, and `Stretch`). The host resolves preferred sizes and
-//! stretch factors against the current output, then uses the resulting boxes for
-//! composition and hit testing. No physical anchor or device-specific size is
-//! part of this model.
+//! The guest supplies an element tree using Slint layout primitives and standard
+//! widgets. The host resolves preferred sizes and stretch factors against the
+//! current output, then uses the resulting boxes for composition and hit testing.
+//! No physical anchor or device-specific size is part of this model.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,12 +15,50 @@ pub enum LayoutElement {
     Rectangle,
     Text,
     Stretch,
+    Button,
+    CheckBox,
+    Switch,
+    ComboBox,
+    Slider,
+    SpinBox,
+    LineEdit,
+    TextEdit,
+    Image,
+    TouchArea,
+    ScrollView,
+    ListView,
+    Path,
 }
 
 impl LayoutElement {
     pub fn is_container(self) -> bool {
-        matches!(self, Self::Window | Self::HorizontalBox | Self::VerticalBox)
+        matches!(
+            self,
+            Self::Window
+                | Self::HorizontalBox
+                | Self::VerticalBox
+                | Self::ScrollView
+                | Self::ListView
+        )
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct LayoutProperties {
+    pub text: Option<String>,
+    pub enabled: Option<bool>,
+    pub visible: Option<bool>,
+    pub checked: Option<bool>,
+    pub value: Option<f32>,
+    pub minimum: Option<f32>,
+    pub maximum: Option<f32>,
+    pub step: Option<f32>,
+    pub current_index: Option<i32>,
+    pub items: Vec<String>,
+    pub path_commands: Option<String>,
+    pub fill: Option<[u8; 4]>,
+    pub stroke: Option<[u8; 4]>,
+    pub stroke_width: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +74,7 @@ pub struct LayoutNode {
     pub interactive: bool,
     pub z_index: i32,
     pub text: Option<String>,
+    pub properties: LayoutProperties,
 }
 
 impl LayoutNode {
@@ -53,6 +91,7 @@ impl LayoutNode {
             interactive: false,
             z_index: 0,
             text: None,
+            properties: LayoutProperties::default(),
         }
     }
 
@@ -69,6 +108,7 @@ impl LayoutNode {
             interactive: false,
             z_index: 0,
             text: None,
+            properties: LayoutProperties::default(),
         }
     }
 }
@@ -95,6 +135,7 @@ pub struct LayoutPlacement {
     pub interactive: bool,
     pub z_index: i32,
     pub text: Option<String>,
+    pub properties: LayoutProperties,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -238,6 +279,7 @@ impl LayoutTree {
             interactive: node.interactive,
             z_index: node.z_index,
             text: node.text.clone(),
+            properties: node.properties.clone(),
         });
         let Some(child_nodes) = children.get(node.id.as_str()) else {
             return;
@@ -246,12 +288,37 @@ impl LayoutTree {
             LayoutElement::HorizontalBox => {
                 self.layout_horizontal(child_nodes, rect, children, placements)
             }
-            LayoutElement::VerticalBox => {
+            LayoutElement::VerticalBox | LayoutElement::ScrollView | LayoutElement::ListView => {
                 self.layout_vertical(child_nodes, rect, children, placements)
             }
             LayoutElement::Window => self.layout_vertical(child_nodes, rect, children, placements),
-            LayoutElement::Rectangle | LayoutElement::Text | LayoutElement::Stretch => {}
+            LayoutElement::Rectangle
+            | LayoutElement::Text
+            | LayoutElement::Stretch
+            | LayoutElement::Button
+            | LayoutElement::CheckBox
+            | LayoutElement::Switch
+            | LayoutElement::ComboBox
+            | LayoutElement::Slider
+            | LayoutElement::SpinBox
+            | LayoutElement::LineEdit
+            | LayoutElement::TextEdit
+            | LayoutElement::Image
+            | LayoutElement::TouchArea
+            | LayoutElement::Path => {}
         }
+    }
+
+    fn is_full_surface_background(node: &LayoutNode) -> bool {
+        matches!(
+            node.element,
+            LayoutElement::Rectangle | LayoutElement::Window
+        ) && !node.interactive
+            && node.z_index < 0
+            && node.preferred_width.is_none()
+            && node.preferred_height.is_none()
+            && node.horizontal_stretch > 0.0
+            && node.vertical_stretch > 0.0
     }
 
     fn layout_horizontal<'a>(
@@ -261,24 +328,48 @@ impl LayoutTree {
         children: &HashMap<&str, Vec<&'a LayoutNode>>,
         placements: &mut Vec<LayoutPlacement>,
     ) {
+        // Negative-z, stretch-to-both-axes Rectangle/Window children are
+        // explicit background layers: paint them over the whole parent, but
+        // keep them out of ordinary flow sizing.
+        for node in nodes {
+            if Self::is_full_surface_background(node) {
+                self.layout_node(node, rect, children, placements);
+            }
+        }
         let fixed: f32 = nodes
             .iter()
-            .map(|node| node.preferred_width.unwrap_or(0.0))
+            .filter(|node| !Self::is_full_surface_background(node))
+            .map(|node| {
+                if node.element == LayoutElement::Stretch && node.horizontal_stretch > 0.0 {
+                    0.0
+                } else {
+                    node.preferred_width.unwrap_or(0.0)
+                }
+            })
             .sum();
         let stretch: f32 = nodes
             .iter()
+            .filter(|node| !Self::is_full_surface_background(node))
             .map(|node| node.horizontal_stretch.max(0.0))
             .sum();
         let remaining = (rect.width - fixed).max(0.0);
         let mut left = rect.left;
         for node in nodes {
-            let width = node.preferred_width.unwrap_or_else(|| {
-                if stretch > 0.0 {
-                    remaining * node.horizontal_stretch.max(0.0) / stretch
-                } else {
-                    0.0
-                }
-            });
+            if Self::is_full_surface_background(node) {
+                continue;
+            }
+            let width = node
+                .preferred_width
+                .filter(|_| {
+                    !(node.element == LayoutElement::Stretch && node.horizontal_stretch > 0.0)
+                })
+                .unwrap_or_else(|| {
+                    if stretch > 0.0 {
+                        remaining * node.horizontal_stretch.max(0.0) / stretch
+                    } else {
+                        0.0
+                    }
+                });
             let height = node
                 .preferred_height
                 .unwrap_or(rect.height)
@@ -301,24 +392,46 @@ impl LayoutTree {
         children: &HashMap<&str, Vec<&'a LayoutNode>>,
         placements: &mut Vec<LayoutPlacement>,
     ) {
+        // Keep full-surface background layers out of vertical flow as well.
+        for node in nodes {
+            if Self::is_full_surface_background(node) {
+                self.layout_node(node, rect, children, placements);
+            }
+        }
         let fixed: f32 = nodes
             .iter()
-            .map(|node| node.preferred_height.unwrap_or(0.0))
+            .filter(|node| !Self::is_full_surface_background(node))
+            .map(|node| {
+                if node.element == LayoutElement::Stretch && node.vertical_stretch > 0.0 {
+                    0.0
+                } else {
+                    node.preferred_height.unwrap_or(0.0)
+                }
+            })
             .sum();
         let stretch: f32 = nodes
             .iter()
+            .filter(|node| !Self::is_full_surface_background(node))
             .map(|node| node.vertical_stretch.max(0.0))
             .sum();
         let remaining = (rect.height - fixed).max(0.0);
         let mut top = rect.top;
         for node in nodes {
-            let height = node.preferred_height.unwrap_or_else(|| {
-                if stretch > 0.0 {
-                    remaining * node.vertical_stretch.max(0.0) / stretch
-                } else {
-                    0.0
-                }
-            });
+            if Self::is_full_surface_background(node) {
+                continue;
+            }
+            let height = node
+                .preferred_height
+                .filter(|_| {
+                    !(node.element == LayoutElement::Stretch && node.vertical_stretch > 0.0)
+                })
+                .unwrap_or_else(|| {
+                    if stretch > 0.0 {
+                        remaining * node.vertical_stretch.max(0.0) / stretch
+                    } else {
+                        0.0
+                    }
+                });
             let width = node.preferred_width.unwrap_or(rect.width).min(rect.width);
             let child_rect = LayoutRect {
                 left: rect.left,
@@ -349,6 +462,7 @@ mod tests {
             interactive: false,
             z_index: 0,
             text: None,
+            properties: LayoutProperties::default(),
         }
     }
 
@@ -402,6 +516,40 @@ mod tests {
             .unwrap();
         assert_eq!(spacer.rect.top, 40.0);
         assert_eq!(spacer.rect.height, 140.0);
+    }
+
+    #[test]
+    fn full_surface_background_stays_out_of_flow_and_hit_testing() {
+        let mut background = node("background", "root", 0, LayoutElement::Rectangle);
+        background.horizontal_stretch = 1.0;
+        background.vertical_stretch = 1.0;
+        background.z_index = -100;
+        let mut row = node("row", "root", 0, LayoutElement::HorizontalBox);
+        row.preferred_height = Some(40.0);
+        row.horizontal_stretch = 1.0;
+        let mut button = node("button", "row", 0, LayoutElement::Rectangle);
+        button.preferred_width = Some(100.0);
+        button.preferred_height = Some(40.0);
+        button.interactive = true;
+        button.z_index = 1;
+        let tree =
+            LayoutTree::new(vec![LayoutNode::window("root"), background, row, button]).unwrap();
+        let snapshot = tree.layout((320, 240));
+        let background = snapshot
+            .placements
+            .iter()
+            .find(|placement| placement.id == "background")
+            .unwrap();
+        assert_eq!(background.rect, snapshot.root);
+        let row = snapshot
+            .placements
+            .iter()
+            .find(|placement| placement.id == "row")
+            .unwrap();
+        assert_eq!(row.rect.top, 0.0);
+        assert_eq!(row.rect.height, 40.0);
+        assert_eq!(snapshot.hit_test(10.0, 10.0), Some("button"));
+        assert_eq!(snapshot.hit_test(310.0, 230.0), None);
     }
 
     #[test]

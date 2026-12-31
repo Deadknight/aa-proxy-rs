@@ -10,6 +10,43 @@ interface ui-state {
         rectangle,
         text,
         stretch,
+        button,
+        check-box,
+        switch,
+        combo-box,
+        slider,
+        spin-box,
+        line-edit,
+        text-edit,
+        image,
+        touch-area,
+        scroll-view,
+        list-view,
+        path,
+    }
+
+    record color {
+        red: u8,
+        green: u8,
+        blue: u8,
+        alpha: u8,
+    }
+
+    // Widget properties are intentionally typed and open-ended. Hosts ignore
+    // unknown names, so new Slint properties can be added without changing the
+    // layout-node shape.
+    variant property-value {
+        text(string),
+        number(f32),
+        integer(s32),
+        boolean(bool),
+        color(color),
+        strings(list<string>),
+    }
+
+    record property {
+        name: string,
+        value: property-value,
     }
 
     record layout-node {
@@ -24,6 +61,17 @@ interface ui-state {
         interactive: bool,
         z-index: s32,
         text: option<string>,
+        properties: list<property>,
+    }
+
+    // Standard widget callbacks are normalized so guests do not depend on
+    // generated Slint callback signatures.
+    record widget-event {
+        id: string,
+        event: string,
+        text: string,
+        value: f32,
+        checked: bool,
     }
 
     record runtime-output {
@@ -54,10 +102,12 @@ interface ui-state {
 }
 
 world ui-script {
+    use ui-state.{widget-event};
     import ui-state;
 
     export on-create: func();
     export on-tick: func(tick: u32);
     export on-pointer: func(x: f32, y: f32, action: u8);
+    export on-widget-event: func(event: widget-event);
     export on-destroy: func();
 }

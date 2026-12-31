@@ -5,7 +5,8 @@
 //! transforms, hit-testing dispatch, transparent pass-through, and lifecycle remain native.
 
 use crate::ui_engine::UiState;
-use crate::ui_layout::{LayoutElement, LayoutNode, LayoutTree};
+pub use crate::ui_engine::UiWidgetEvent;
+use crate::ui_layout::{LayoutElement, LayoutNode, LayoutProperties, LayoutTree};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GuestStateValues {
@@ -33,7 +34,8 @@ pub mod bindings {
 
 use bindings::aa_proxy::slint_wasm_test::ui_state::{
     Host as UiStateHost, LayoutElement as WitLayoutElement, LayoutNode as WitLayoutNode,
-    RuntimeOutput as WitRuntimeOutput, StateUpdate,
+    Property as WitProperty, PropertyValue as WitPropertyValue, RuntimeOutput as WitRuntimeOutput,
+    StateUpdate, WidgetEvent as WitWidgetEvent,
 };
 use bindings::UiScript;
 
@@ -211,7 +213,25 @@ fn convert_layout_node(node: WitLayoutNode) -> Option<LayoutNode> {
         WitLayoutElement::Rectangle => LayoutElement::Rectangle,
         WitLayoutElement::Text => LayoutElement::Text,
         WitLayoutElement::Stretch => LayoutElement::Stretch,
+        WitLayoutElement::Button => LayoutElement::Button,
+        WitLayoutElement::CheckBox => LayoutElement::CheckBox,
+        WitLayoutElement::Switch => LayoutElement::Switch,
+        WitLayoutElement::ComboBox => LayoutElement::ComboBox,
+        WitLayoutElement::Slider => LayoutElement::Slider,
+        WitLayoutElement::SpinBox => LayoutElement::SpinBox,
+        WitLayoutElement::LineEdit => LayoutElement::LineEdit,
+        WitLayoutElement::TextEdit => LayoutElement::TextEdit,
+        WitLayoutElement::Image => LayoutElement::Image,
+        WitLayoutElement::TouchArea => LayoutElement::TouchArea,
+        WitLayoutElement::ScrollView => LayoutElement::ScrollView,
+        WitLayoutElement::ListView => LayoutElement::ListView,
+        WitLayoutElement::Path => LayoutElement::Path,
     };
+    let mut properties = LayoutProperties::default();
+    for property in node.properties {
+        apply_property(&mut properties, property);
+    }
+    let text = node.text.or_else(|| properties.text.clone());
     Some(LayoutNode {
         id: node.id,
         parent: node.parent,
@@ -223,8 +243,39 @@ fn convert_layout_node(node: WitLayoutNode) -> Option<LayoutNode> {
         vertical_stretch: node.vertical_stretch,
         interactive: node.interactive,
         z_index: node.z_index,
-        text: node.text,
+        text,
+        properties,
     })
+}
+
+fn apply_property(properties: &mut LayoutProperties, property: WitProperty) {
+    match (property.name.as_str(), property.value) {
+        ("text", WitPropertyValue::Text(value)) => properties.text = Some(value),
+        ("enabled", WitPropertyValue::Boolean(value)) => properties.enabled = Some(value),
+        ("visible", WitPropertyValue::Boolean(value)) => properties.visible = Some(value),
+        ("checked", WitPropertyValue::Boolean(value)) => properties.checked = Some(value),
+        ("value", WitPropertyValue::Number(value)) => properties.value = Some(value),
+        ("value", WitPropertyValue::Integer(value)) => properties.value = Some(value as f32),
+        ("minimum", WitPropertyValue::Number(value)) => properties.minimum = Some(value),
+        ("minimum", WitPropertyValue::Integer(value)) => properties.minimum = Some(value as f32),
+        ("maximum", WitPropertyValue::Number(value)) => properties.maximum = Some(value),
+        ("maximum", WitPropertyValue::Integer(value)) => properties.maximum = Some(value as f32),
+        ("step", WitPropertyValue::Number(value)) => properties.step = Some(value),
+        ("step", WitPropertyValue::Integer(value)) => properties.step = Some(value as f32),
+        ("current-index", WitPropertyValue::Integer(value)) => {
+            properties.current_index = Some(value)
+        }
+        ("items", WitPropertyValue::Strings(value)) => properties.items = value,
+        ("path-commands", WitPropertyValue::Text(value)) => properties.path_commands = Some(value),
+        ("fill", WitPropertyValue::Color(value)) => {
+            properties.fill = Some([value.red, value.green, value.blue, value.alpha])
+        }
+        ("stroke", WitPropertyValue::Color(value)) => {
+            properties.stroke = Some([value.red, value.green, value.blue, value.alpha])
+        }
+        ("stroke-width", WitPropertyValue::Number(value)) => properties.stroke_width = Some(value),
+        _ => {}
+    }
 }
 
 struct HostState {
@@ -397,6 +448,26 @@ impl WasmUiStateScript {
         Ok(())
     }
 
+    pub fn on_widget_event(&mut self, event: &UiWidgetEvent) -> Result<()> {
+        if !self.created {
+            self.on_create()?;
+        }
+        self.reset_budget()?;
+        self.bindings
+            .call_on_widget_event(
+                &mut self.store,
+                &WitWidgetEvent {
+                    id: event.id.clone(),
+                    event: event.event.clone(),
+                    text: event.text.clone(),
+                    value: event.value,
+                    checked: event.checked,
+                },
+            )
+            .context("UI WASM widget event")?;
+        Ok(())
+    }
+
     pub fn on_destroy(&mut self) -> Result<()> {
         if !self.created {
             return Ok(());
@@ -507,5 +578,38 @@ mod tests {
     fn adapter_without_guest_layout_stays_empty() {
         let adapter = UiStateAdapter::default();
         assert!(adapter.state().layout.is_none());
+    }
+
+    #[test]
+    fn standard_widget_properties_are_preserved() {
+        let mut adapter = UiStateAdapter::default();
+        adapter.begin_call();
+        adapter.apply(StateUpdate::SetLayoutNode(WitLayoutNode {
+            id: "button".into(),
+            parent: Some("root".into()),
+            order: 0,
+            element: WitLayoutElement::Button,
+            preferred_width: Some(120.0),
+            preferred_height: Some(48.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 1,
+            text: Some("Apply".into()),
+            properties: vec![
+                WitProperty {
+                    name: "enabled".into(),
+                    value: WitPropertyValue::Boolean(true),
+                },
+                WitProperty {
+                    name: "checked".into(),
+                    value: WitPropertyValue::Boolean(false),
+                },
+            ],
+        }));
+        let node = adapter.layout_nodes.get("button").expect("button node");
+        assert_eq!(node.element, LayoutElement::Button);
+        assert_eq!(node.properties.enabled, Some(true));
+        assert_eq!(node.properties.checked, Some(false));
     }
 }
