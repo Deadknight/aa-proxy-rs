@@ -16,8 +16,8 @@ ARG VENDORED_OPENSSL=true
 # Keep wasm-scripting.
 # Override with e.g. --build-arg CARGO_FEATURE_FLAGS="" to build the Cargo.toml defaults.
 ARG CARGO_FEATURE_FLAGS="--no-default-features --features wasm-scripting,openssl-backend"
-# Optional Slint UI (feature slint-ui) build example:
-#   --build-arg CARGO_FEATURE_FLAGS="--no-default-features --features wasm-scripting,openssl-backend,slint-ui"
+# Generic WASM UI build example:
+#   --build-arg CARGO_FEATURE_FLAGS="--no-default-features --features wasm-scripting,openssl-backend,wasm-ui-state"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \

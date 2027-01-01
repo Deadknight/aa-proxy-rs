@@ -1,6 +1,6 @@
-//! Slint-native layout model shared by WASM guests and the native host.
+//! Generic layout model shared by WASM guests and the native host.
 //!
-//! The guest supplies an element tree using Slint layout primitives and standard
+//! The guest supplies an element tree using shared layout primitives and standard
 //! widgets. The host resolves preferred sizes and stretch factors against the
 //! current output, then uses the resulting boxes for composition and hit testing.
 //! No physical anchor or device-specific size is part of this model.

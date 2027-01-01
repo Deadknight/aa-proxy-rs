@@ -305,7 +305,7 @@ pub(crate) struct HuInputRoute {
 /// pass-through and transparent regions are not queued. Later MOVE/UP packets stay with the
 /// initial gesture policy even if the pointer leaves it. Relative input is deliberately
 /// unsupported.
-#[cfg(feature = "slint-ui-wasm-state")]
+#[cfg(feature = "wasm-ui-state")]
 pub(crate) fn route_hu_input_to_wasm_overlay(
     pkt: &Packet,
     routes: &HashMap<u8, HuInputRoute>,
@@ -513,7 +513,7 @@ pub(crate) fn route_hu_input_to_wasm_overlay(
     }
 }
 
-#[cfg(not(feature = "slint-ui-wasm-state"))]
+#[cfg(not(feature = "wasm-ui-state"))]
 pub(crate) fn route_hu_input_to_wasm_overlay(
     _pkt: &Packet,
     _routes: &HashMap<u8, HuInputRoute>,
@@ -533,7 +533,7 @@ enum TouchTarget {
     VideoOverlay(u8),
 }
 
-/// Routes a whole touch gesture (down to up) either to the local Slint UI or to the phone. The
+/// Routes a whole touch gesture (down to up) either to the local WASM UI or to the phone. The
 /// decision is made on the press so that dragging off the overlay does not leak the gesture to
 /// Android Auto.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -773,9 +773,9 @@ pub(crate) fn spawn_for_session(
         let channel = output
             .channel
             .and_then(|video_channel| input_channels.get(&video_channel).copied());
-        #[cfg(feature = "slint-ui")]
+        #[cfg(feature = "wasm-ui-state")]
         let local_ui = crate::drm_output::ui_enabled_for(&profile.id);
-        #[cfg(not(feature = "slint-ui"))]
+        #[cfg(not(feature = "wasm-ui-state"))]
         let local_ui = false;
         let video_overlay = mapped_video_overlay_channel(
             output.channel,
@@ -814,7 +814,7 @@ pub(crate) fn spawn_for_session(
         };
         match (channel, local_ui, video_overlay) {
             (Some(channel), true, None) => info!(
-                "{} output {}: sending the touches of {} ({}) to channel <b>{:#04x}</> and the local Slint UI",
+                "{} output {}: sending the touches of {} ({}) to channel <b>{:#04x}</> and the local WASM UI",
                 NAME,
                 profile.id,
                 profile.touch_device.display(),
@@ -830,7 +830,7 @@ pub(crate) fn spawn_for_session(
                 channel
             ),
             (None, true, None) => info!(
-                "{} output {}: sending the touches of {} ({}) to the local Slint UI only",
+                "{} output {}: sending the touches of {} ({}) to the local WASM UI only",
                 NAME,
                 profile.id,
                 profile.touch_device.display(),
@@ -848,7 +848,7 @@ pub(crate) fn spawn_for_session(
             ),
             (Some(channel), true, Some(video_channel)) => info!(
                 "{} output {}: sending the touches of {} ({}) to channel <b>{:#04x}</>, \
-                 local Slint UI, and WASM video overlay channel <b>{:#04x}</>",
+                 local WASM UI, and WASM video overlay channel <b>{:#04x}</>",
                 NAME,
                 profile.id,
                 profile.touch_device.display(),
@@ -857,7 +857,7 @@ pub(crate) fn spawn_for_session(
                 video_channel
             ),
             (None, true, Some(video_channel)) => info!(
-                "{} output {}: sending the touches of {} ({}) to local Slint UI and \
+                "{} output {}: sending the touches of {} ({}) to local WASM UI and \
                  WASM video overlay channel <b>{:#04x}</>",
                 NAME,
                 profile.id,
@@ -927,9 +927,9 @@ fn run_device(
             .then(|| transform.map_to_panel(normalized_x, normalized_y));
         let video_position =
             video_overlay.and_then(|_| transform.map_to_video_overlay(normalized_x, normalized_y));
-        #[cfg(feature = "slint-ui")]
+        #[cfg(feature = "wasm-ui-state")]
         let ui_layout = crate::drm_output::ui_layout_for(output_id);
-        #[cfg(not(feature = "slint-ui"))]
+        #[cfg(not(feature = "wasm-ui-state"))]
         let ui_layout = transform.ui_layout.clone();
         let geometry = local_ui.then(|| {
             crate::drm_output::overlay_geometry_for_layout(
@@ -987,7 +987,7 @@ fn run_device(
             }
         }
         if send_to_ui {
-            #[cfg(feature = "slint-ui")]
+            #[cfg(feature = "wasm-ui-state")]
             if let (Some((panel_x, panel_y)), Some((overlay_x, overlay_y))) =
                 (panel_position, overlay_position)
             {
@@ -1025,7 +1025,7 @@ fn run_device(
             if let TouchTarget::VideoOverlay(video_channel) = target {
                 if let Some((video_x, video_y)) = video_position.or(last_video_position) {
                     last_video_position = Some((video_x, video_y));
-                    #[cfg(feature = "slint-ui-wasm-state")]
+                    #[cfg(feature = "wasm-ui-state")]
                     if let Some((panel_x, panel_y)) = panel_position {
                         let action = match sample.action {
                             PointerAction::ACTION_DOWN => crate::ui_engine::UiPointerAction::Down,
@@ -1577,7 +1577,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "slint-ui-wasm-state")]
+    #[cfg(feature = "wasm-ui-state")]
     #[test]
     fn main_video_default_consume_queues_input_report_and_drops_hu_packet() {
         let channel = 0x02;
@@ -1655,7 +1655,7 @@ mod tests {
         overlay::take_test_wasm_video_pointer_events(channel);
     }
 
-    #[cfg(feature = "slint-ui-wasm-state")]
+    #[cfg(feature = "wasm-ui-state")]
     #[test]
     fn observe_video_gesture_queues_move_and_up_without_consuming_hu_reports() {
         let channel = 0x7f;

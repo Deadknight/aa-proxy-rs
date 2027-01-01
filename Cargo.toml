@@ -26,17 +26,15 @@ io-uring = ["dep:tokio-uring"]
 # through the vendor cvi_mpi libraries. Needs, at build time, CVI_MPI_INC (cvi_mpi headers)
 # and CVI_MPI_LIB (libsys/libvenc/libvdec/libatomic for the target), see build.rs.
 cvi = ["dep:cc"]
-# Optional Slint UI: compiles the generic WASM host in ui/wasm_host.slint and renders
-# guest-owned layouts offscreen with Slint's software renderer. Off by default.
-slint-ui = ["dep:slint", "dep:slint-build", "dep:i-slint-core"]
-# Production-gated generic UI bridge. WASM owns the Slint-native layout tree,
-# UI state and event logic; native Slint/DRM/touch integration remains unchanged.
-slint-ui-wasm-state = [
-    "slint-ui",
+# Production-gated generic UI bridge. WASM owns the layout tree, UI state and event logic;
+# the host uses only the dual-WASM draw-list transport.
+wasm-ui-state = [
     "wasmtime",
     "wasmtime/component-model",
     "wasmtime-wasi",
 ]
+# Compatibility alias for deployment scripts using the pre-rename feature name.
+slint-ui-wasm-state = ["wasm-ui-state"]
 wasm-scripting = ["wasmtime", "wasmtime/component-model", "wasmtime-wasi", "notify"]
 
 [dependencies]
@@ -95,8 +93,8 @@ sha2 = "0.10.9"
 libc = "0.2.177"
 time = { version = "0.3", features = ["parsing", "macros"] }
 evdev = { version = "0.13", features = ["tokio"] }
-wasmtime = { version = "38", features = ["async"], optional = true }
-wasmtime-wasi = { version = "38", optional = true }
+wasmtime = { version = "=52.0.1", features = ["anyhow", "async"], optional = true }
+wasmtime-wasi = { version = "=52.0.1", optional = true }
 notify = { version = "8", optional = true }
 ureq = "2"
 rust_h264 = "0.4"
@@ -107,10 +105,6 @@ rusty_h264 = { version = "0.16", default-features = false, features = ["std", "a
 png = "0.17"
 wpactrl = "0.5.1"
 fontdue = "0.9.4"
-# Optional Slint UI spike, see the `slint-ui` feature. Pinned to 1.13 for Rust 1.85
-# compatibility with the existing Docker/Buildroot toolchains.
-slint = { version = "=1.13.0", default-features = false, features = ["std", "renderer-software", "compat-1-2", "software-renderer-systemfonts"], optional = true }
-i-slint-core = { version = "=1.13.0", default-features = false, features = ["std", "software-renderer-systemfonts"], optional = true }
 
 [patch.crates-io]
 tokio-uring = { git = "https://github.com/manio/tokio-uring", branch = "musl-riscv" }
@@ -119,7 +113,6 @@ tokio-uring = { git = "https://github.com/manio/tokio-uring", branch = "musl-ris
 cc = { version = "1", optional = true }
 protoc-bin-vendored = "3.1.0"
 protobuf-codegen = "3.7.1"
-slint-build = { version = "=1.13.0", optional = true }
 
 [[bin]]
 name = "generate_config"

@@ -1,0 +1,122 @@
+package aa-proxy:dual-render@1.0.0;
+
+interface protocol {
+    enum pixel-format {
+        premultiplied-rgba8,
+    }
+
+    enum asset-kind {
+        image,
+        font,
+    }
+
+    record asset-handle {
+        id: u32,
+        kind: asset-kind,
+    }
+
+    record protocol-limits {
+        max-width: u32,
+        max-height: u32,
+        max-stride: u32,
+        max-dirty-rects: u32,
+    }
+
+    record memory-descriptor {
+        protocol-version: u32,
+        memory-len: u32,
+        draw-list-offset: u32,
+        draw-list-capacity: u32,
+        framebuffer-offset: u32,
+        framebuffer-stride: u32,
+        width: u32,
+        height: u32,
+        framebuffer-count: u32,
+        format: pixel-format,
+        limits: protocol-limits,
+    }
+
+    record rect {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    }
+
+    record text-command {
+        rect: rect,
+        text: string,
+    }
+
+    enum control-kind {
+        button,
+        check-box,
+        switch,
+    }
+
+    record control-command {
+        rect: rect,
+        kind: control-kind,
+        text: string,
+        checked: bool,
+        enabled: bool,
+    }
+
+    variant draw-command {
+        rect(rect),
+        text(text-command),
+        control(control-command),
+    }
+
+    record dirty-rect {
+        rect: rect,
+    }
+
+    record draw-list {
+        state-key: u64,
+        commands: list<draw-command>,
+        dirty: list<dirty-rect>,
+        full-redraw: bool,
+    }
+
+    record frame-ready {
+        frame-id: u64,
+        buffer-index: u32,
+        dirty: list<dirty-rect>,
+        full-redraw: bool,
+    }
+
+    // Host-managed transport descriptor. The UI publishes a draw-list only when
+    // its state or layout key changes; the renderer returns one owned framebuffer
+    // for the host to composite and release.
+    describe-memory: func() -> memory-descriptor;
+    publish-draw-list: func(draw: draw-list) -> result<u32, string>;
+    signal-frame-ready: func(frame: frame-ready) -> result;
+    release-frame: func(frame-id: u64, buffer-index: u32) -> result;
+}
+
+interface ui-module {
+    use protocol.{asset-handle};
+    use protocol.{draw-list};
+    use protocol.{memory-descriptor};
+
+    configure: func(memory: memory-descriptor);
+    request-asset: func(handle: asset-handle) -> bool;
+    emit-draw-list: func(draw: draw-list) -> bool;
+}
+
+interface renderer-module {
+    use protocol.{draw-list, frame-ready, memory-descriptor};
+
+    configure: func(memory: memory-descriptor);
+    render: func(draw: draw-list) -> result<frame-ready, string>;
+    // Returns the owned framebuffer bytes for the ready frame. The host releases
+    // the frame after compositing; implementations must reject stale tokens.
+    read-frame: func(frame: frame-ready) -> result<list<u8>, string>;
+    release: func(frame: frame-ready);
+}
+
+world dual-wasm-render {
+    export ui-module;
+    export renderer-module;
+}

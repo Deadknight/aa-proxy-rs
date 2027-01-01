@@ -1,7 +1,7 @@
 package aa-proxy:slint-wasm-test;
 
-// Slint-native element names and layout semantics. A guest describes the tree;
-// the host resolves preferred sizes and stretch against the current output.
+// Generic layout and state protocol. A guest describes its layout tree and owns
+// state/event decisions; the host validates geometry and routes input.
 interface ui-state {
     enum layout-element {
         window,
@@ -40,9 +40,7 @@ interface ui-state {
         observe,
     }
 
-    // Widget properties are intentionally typed and open-ended. Hosts ignore
-    // unknown names, so new Slint properties can be added without changing the
-    // layout-node shape.
+    // Typed properties keep the protocol extensible without changing layout-node.
     variant property-value {
         text(string),
         number(f32),
@@ -63,8 +61,6 @@ interface ui-state {
         video,
     }
 
-    // Requests are explicit and host-owned. The returned bool only reports
-    // package validation; WASM never receives a filesystem path.
     request-font: func(family: string, asset-id: string) -> bool;
     request-asset: func(kind: asset-kind, asset-id: string) -> bool;
 
@@ -83,10 +79,6 @@ interface ui-state {
         properties: list<property>,
     }
 
-    // Standard widget callbacks are normalized so guests do not depend on
-    // generated Slint callback signatures. The optional native keyboard emits
-    // `key-input` with one UTF-8 key in `text` (letters/digits, `BACKSPACE`,
-    // `ENTER`, or a space) and `keyboard-close` with an empty text value.
     record widget-event {
         id: string,
         event: string,
@@ -97,25 +89,18 @@ interface ui-state {
 
     record runtime-output {
         id: string,
-        // Canonical media role (`main`, `cluster`, or `auxiliary`) when this
-        // output is attached to an Android Auto video channel.
         kind: string,
         channel: option<u8>,
-        // Physical DRM scanout dimensions used by the UI layout.
         width: u32,
         height: u32,
-        // Source video dimensions, or zero for a standalone UI output.
         video-width: u32,
         video-height: u32,
-        // Clockwise output and touch-coordinate rotations.
         rotation: u16,
         touch-rotation: u16,
         touch-enabled: bool,
         available: bool,
     }
 
-    // The host validates the returned output list and rebinding; a guest never
-    // gets direct DRM/KMS access.
     runtime-outputs: func() -> list<runtime-output>;
     select-output: func(output-id: string) -> bool;
 

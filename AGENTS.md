@@ -38,6 +38,28 @@ A change that is small and works well on one setup can break another one. Keep t
 - Before committing: `cargo fmt` (enforced by the pre-commit hook installed by `./setup-dev.sh`)
   and `cargo test --lib`.
 
+## DHU validation
+
+- Start or restart Android Auto's head-unit server from the Android Auto Settings overflow menu:
+  open the three-dot menu, choose `Stop head unit server`, wait 4 seconds, reopen the menu,
+  choose `Start head unit server`, and wait 4 seconds.
+- If the emulator is missing, start the `Pixel_7_API_35` AVD and wait for
+  `sys.boot_completed=1`.
+- For the one-time DHU port forward, run:
+  `adb -s emulator-5554 forward tcp:5278 tcp:5277`.
+- Start DHU only from `/Users/edo/Library/Android/sdk/extras/google/auto`:
+  `./desktop-head-unit --adb 192.168.1.166:5277 --config default.ini`.
+- Use DHU's built-in commands, not host GUI clicks:
+  `sleep 10`, `screenshot <file>.png`, and `tap <x> <y>`.
+- A TCP `connected` line is not sufficient. Consider DHU connected only when a screenshot
+  succeeds and shows the AA video/UI; `Don't have video focus` or a missing/blank screenshot
+  means the session is not ready.
+- If DHU still has no video after the head-unit server restart, reset aa-proxy before retrying:
+  `ssh root@192.168.1.166 'killall aa; rm -f /var/run/aa.pid; /etc/init.d/S93aa-proxy-rs start'`.
+- Direct-MD test chain must remain:
+  Mac `TCP:5279` (socat) -> `127.0.0.1:5278` -> ADB forward -> emulator `5277`;
+  do not open a second socat when `5279` is already listening.
+
 ## Code style
 
 - Log with the `simplelog` macros (`info!`, `warn!`, ...) and the module's `NAME` prefix, not with

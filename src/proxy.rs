@@ -652,6 +652,18 @@ async fn tcp_connect_to_aa_server(addr: &str) -> Result<NativeTcpStream> {
 /// falling back to a full restart.
 #[cfg(not(feature = "io-uring"))]
 const MAX_EARLY_PHONE_REFRESHES: u32 = 3;
+/// Select the HU-side transport for a session.
+///
+/// A configured direct MD endpoint is the existing opt-in for the TCP lab path, so it must not
+/// get stuck behind the real-USB accessory wait when `dhu` is stale or omitted. With neither
+/// direct MD nor DHU/car-Wi-Fi MITM configured, keep the real USB path.
+fn use_tcp_hu_endpoint(
+    config: &crate::config::AppConfig,
+    direct_md: bool,
+    car_wifi_mitm: bool,
+) -> bool {
+    config.dhu || direct_md || car_wifi_mitm
+}
 
 /// Whether a failed early version exchange or TLS handshake may reconnect only the phone
 /// (AppConfig::early_md_refresh_secs) instead of asking main.rs for a full restart. Before the
@@ -1120,6 +1132,17 @@ pub async fn io_loop(
                 "{} 🛰️ MD direct TCP mode enabled, delaying MD connect until HU/DHU is ready: <u>{}</u>",
                 NAME, aa_server_tcp_addr
             );
+            if use_tcp_hu_endpoint(&config, aa_server_tcp_enabled, false) {
+                info!(
+                    "{} 🛰️ MD direct TCP readiness gate: waiting for a DHU TCP client on port {} before connecting the MD endpoint",
+                    NAME, TCP_DHU_PORT
+                );
+            } else if config.wired.is_some() {
+                warn!(
+                    "{} ⚠️ MD direct TCP readiness gate: wired USB is configured; waiting for the USB accessory instead",
+                    NAME
+                );
+            }
             usb_connected.store(false, Ordering::Relaxed);
         } else if config.wired.is_some() {
             info!("{} 💤 waiting for USB or bluetooth handshake...", NAME);
@@ -1469,7 +1492,7 @@ pub async fn io_loop(
                 "car-wifi-mitm" | "wifi-mitm"
             );
 
-        if config.dhu || bt_car_wifi_mitm_hu_tcp {
+        if use_tcp_hu_endpoint(&config, aa_server_tcp_enabled, bt_car_wifi_mitm_hu_tcp) {
             if bt_car_wifi_mitm_hu_tcp && !config.dhu {
                 info!(
                     "{} 🧪 bt-wireless-proxy car-wifi-mitm: using DHU TCP listener as the HU-side endpoint for the normal MITM path",
@@ -1488,6 +1511,10 @@ pub async fn io_loop(
             )
             .await
             {
+                info!(
+                    "{} ✅ HU/DHU TCP readiness gate opened; MD direct TCP connect may proceed",
+                    NAME
+                );
                 hu_tcp = Some(s);
             } else {
                 // notify main loop to restart
@@ -1775,6 +1802,10 @@ pub async fn io_loop(
         }
 
         if aa_server_tcp_enabled {
+            info!(
+                "{} 🛰️ MD direct TCP readiness gate satisfied; connecting the MD endpoint now",
+                NAME
+            );
             match tcp_connect_to_aa_server(&aa_server_tcp_addr).await {
                 Ok(s) => {
                     if let Ok(socket_addr) = aa_server_tcp_addr.parse::<SocketAddr>() {
@@ -2157,5 +2188,31 @@ mod early_phone_tests {
         ));
         config.change_usb_order = true;
         assert!(!early_failure_can_refresh(&config, 0));
+    }
+}
+
+#[cfg(test)]
+mod readiness_gate_tests {
+    use super::*;
+
+    #[test]
+    fn direct_md_selects_tcp_hu_even_without_dhu_flag() {
+        let config = crate::config::AppConfig::default();
+        assert!(use_tcp_hu_endpoint(&config, true, false));
+    }
+
+    #[test]
+    fn default_transport_keeps_real_usb_path() {
+        let config = crate::config::AppConfig::default();
+        assert!(!use_tcp_hu_endpoint(&config, false, false));
+    }
+
+    #[test]
+    fn dhu_and_car_wifi_modes_select_tcp_hu() {
+        let mut config = crate::config::AppConfig::default();
+        config.dhu = true;
+        assert!(use_tcp_hu_endpoint(&config, false, false));
+        config.dhu = false;
+        assert!(use_tcp_hu_endpoint(&config, false, true));
     }
 }

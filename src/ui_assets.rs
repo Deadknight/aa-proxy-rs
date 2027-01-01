@@ -1,4 +1,4 @@
-//! Bounded, guest-owned assets for the WASM Slint host.
+//! Bounded, guest-owned assets for the WASM UI host.
 //!
 //! A guest component may request only files below the sibling `assets/` directory next to the
 //! component. Requests never expose paths to WASM and never allow absolute paths, traversal, or

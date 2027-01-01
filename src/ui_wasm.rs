@@ -1,6 +1,6 @@
 //! Bounded native host for the optional WASM UI guest.
 //!
-//! The guest submits a Slint-native layout tree and UI state through
+//! The guest submits a generic layout tree and UI state through
 //! `wit/ui-state/world.wit`; native DRM/KMS, touch transport, coordinate
 //! transforms, hit-testing dispatch, transparent pass-through, and lifecycle remain native.
 
@@ -582,20 +582,29 @@ impl WasmUiStateScript {
         let mut config = Config::new();
         config.wasm_component_model(true);
         config.consume_fuel(true);
-        let engine = Engine::new(&config).context("create UI WASM engine")?;
-        let component =
-            Component::from_file(&engine, component_path.as_ref()).with_context(|| {
+        let engine = Engine::new(&config)
+            .map_err(anyhow::Error::from)
+            .context("create UI WASM engine")?;
+        let component = Component::from_file(&engine, component_path.as_ref())
+            .map_err(anyhow::Error::from)
+            .with_context(|| {
                 format!(
                     "load UI WASM component {}",
                     component_path.as_ref().display()
                 )
             })?;
         let mut linker = Linker::<HostState>::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).context("link WASI")?;
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
+            .map_err(anyhow::Error::from)
+            .context("link WASI")?;
         bindings::aa_proxy::slint_wasm_test::ui_state::add_to_linker::<
             HostState,
             HasSelf<HostState>,
-        >(&mut linker, |state: &mut HostState| state)
+        >(
+            &mut linker,
+            |state: &mut HostState| state,
+        )
+        .map_err(anyhow::Error::from)
         .context("link UI state interface")?;
         let mut store = Store::new(
             &engine,
@@ -608,8 +617,12 @@ impl WasmUiStateScript {
                 resource_table: ResourceTable::new(),
             },
         );
-        store.set_fuel(FUEL_PER_CALL).context("set UI WASM fuel")?;
+        store
+            .set_fuel(FUEL_PER_CALL)
+            .map_err(anyhow::Error::from)
+            .context("set UI WASM fuel")?;
         let bindings = UiScript::instantiate(&mut store, &component, &linker)
+            .map_err(anyhow::Error::from)
             .context("instantiate UI WASM component")?;
         Ok(Self {
             store,
@@ -668,6 +681,7 @@ impl WasmUiStateScript {
     fn reset_budget(&mut self) -> Result<()> {
         self.store
             .set_fuel(FUEL_PER_CALL)
+            .map_err(anyhow::Error::from)
             .context("reset UI WASM fuel")?;
         self.store.data_mut().adapter.begin_call();
         Ok(())
@@ -677,6 +691,7 @@ impl WasmUiStateScript {
         self.reset_budget()?;
         self.bindings
             .call_on_create(&mut self.store)
+            .map_err(anyhow::Error::from)
             .context("UI WASM on-create")?;
         self.created = true;
         self.output_signature = self.store.data().router.lock().ok().and_then(|router| {
@@ -715,6 +730,7 @@ impl WasmUiStateScript {
         self.reset_budget()?;
         self.bindings
             .call_on_tick(&mut self.store, tick)
+            .map_err(anyhow::Error::from)
             .context("UI WASM on-tick")?;
         Ok(())
     }
@@ -731,6 +747,7 @@ impl WasmUiStateScript {
         };
         self.bindings
             .call_on_pointer(&mut self.store, event.x, event.y, action)
+            .map_err(anyhow::Error::from)
             .context("UI WASM on-pointer")?;
         Ok(())
     }
@@ -741,6 +758,7 @@ impl WasmUiStateScript {
         }
         self.store
             .set_fuel(FUEL_PER_CALL)
+            .map_err(anyhow::Error::from)
             .context("reset UI WASM fuel")?;
         self.store.data_mut().adapter.begin_widget_event();
         let result = self
@@ -755,6 +773,7 @@ impl WasmUiStateScript {
                     checked: event.checked,
                 },
             )
+            .map_err(anyhow::Error::from)
             .context("UI WASM widget event");
         self.store.data_mut().adapter.finish_widget_event();
         result?;
@@ -768,6 +787,7 @@ impl WasmUiStateScript {
         self.reset_budget()?;
         self.bindings
             .call_on_destroy(&mut self.store)
+            .map_err(anyhow::Error::from)
             .context("UI WASM on-destroy")?;
         self.created = false;
         Ok(())
@@ -779,6 +799,11 @@ impl WasmUiStateScript {
 
     pub fn adapter(&self) -> &UiStateAdapter {
         &self.store.data().adapter
+    }
+
+    /// Monotonic guest state key consumed by the dual-WASM renderer cache.
+    pub fn render_state_key(&self) -> u64 {
+        self.store.data().adapter.applied_updates() as u64
     }
 }
 
@@ -1270,7 +1295,7 @@ mod tests {
 
     #[test]
     fn widget_state_survives_output_rebind() {
-        let Ok(guest) = std::env::var("SLINT_WASM_GUEST") else {
+        let Ok(guest) = std::env::var("WASM_UI_GUEST") else {
             return;
         };
         let router = Arc::new(Mutex::new(UiOutputRouter::default()));
@@ -1336,7 +1361,7 @@ mod tests {
 
     #[test]
     fn first_render_1280x720_binds_guest_geometry_and_event_sequence() {
-        let Ok(guest) = std::env::var("SLINT_WASM_GUEST") else {
+        let Ok(guest) = std::env::var("WASM_UI_GUEST") else {
             return;
         };
         let router = Arc::new(Mutex::new(UiOutputRouter::default()));

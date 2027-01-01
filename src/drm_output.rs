@@ -4,11 +4,12 @@
 //! one CRTC and two dumb XRGB8888 framebuffers. It needs no X11/Wayland and the devices are open
 //! only during a session with an output enabled.
 
+use crate::wasm_frame_transport::DirtyRegion;
 use rusty_h264::YuvFrame;
 use simplelog::*;
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 use std::cell::RefCell;
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, RawFd};
@@ -302,7 +303,7 @@ fn map_physical_to_scanout(
     }
 }
 
-/// Maps scanout coordinates back into the physical orientation used by the Slint surface.
+/// Maps scanout coordinates back into the physical orientation used by the WASM surface.
 pub(crate) fn scanout_to_physical(
     output_size: (usize, usize),
     transform: OutputTransform,
@@ -370,7 +371,7 @@ fn scanout_pixel_to_physical(
     }
 }
 
-/// Derives full-surface geometry and child hit regions from the Slint-native layout tree.
+/// Derives full-surface geometry and child hit regions from the guest layout tree.
 pub(crate) fn overlay_geometry_for_layout(
     output_size: (usize, usize),
     transform: OutputTransform,
@@ -504,7 +505,7 @@ pub(crate) fn overlay_contains_in_scanout_for_layout(
 }
 
 /// One premultiplied RGBA pixel read from a rendered overlay.
-#[cfg_attr(not(feature = "slint-ui"), allow(dead_code))]
+#[cfg_attr(not(feature = "wasm-ui-state"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PremultipliedRgba {
     pub red: u8,
@@ -513,16 +514,36 @@ pub struct PremultipliedRgba {
     pub alpha: u8,
 }
 
-/// Alpha-composites a premultiplied RGBA source over an opaque XRGB8888 target (`[B, G, R, X]`).
-/// `source` returns the pixel at `(x, y)` of a `source_size` buffer placed at `origin` on the
-/// screen. Pixels outside the screen are clipped, fully transparent pixels are skipped.
-#[cfg_attr(not(feature = "slint-ui"), allow(dead_code))]
+/// Alpha-composites a premultiplied RGBA source over an opaque XRGB8888 target.
+#[cfg_attr(not(feature = "wasm-ui-state"), allow(dead_code))]
 pub fn composite_premultiplied_overlay(
     dst: &mut [u8],
     pitch: usize,
     screen_size: (usize, usize),
     origin: (usize, usize),
     source_size: (usize, usize),
+    source: impl FnMut(usize, usize) -> PremultipliedRgba,
+) {
+    composite_premultiplied_overlay_dirty(
+        dst,
+        pitch,
+        screen_size,
+        origin,
+        source_size,
+        DirtyRegion::full(),
+        source,
+    );
+}
+
+/// Alpha-composites only dirty source pixels over an opaque XRGB8888 target.
+#[cfg_attr(not(feature = "wasm-ui-state"), allow(dead_code))]
+pub fn composite_premultiplied_overlay_dirty(
+    dst: &mut [u8],
+    pitch: usize,
+    screen_size: (usize, usize),
+    origin: (usize, usize),
+    source_size: (usize, usize),
+    dirty: DirtyRegion,
     mut source: impl FnMut(usize, usize) -> PremultipliedRgba,
 ) {
     let (screen_w, screen_h) = screen_size;
@@ -536,6 +557,9 @@ pub fn composite_premultiplied_overlay(
     for y in 0..copy_h {
         let dst_row = (origin_y + y) * pitch + origin_x * 4;
         for x in 0..copy_w {
+            if !dirty.contains(x as u32, y as u32) {
+                continue;
+            }
             let pixel = source(x, y);
             if pixel.alpha == 0 {
                 continue;
@@ -794,12 +818,13 @@ impl FlipErrors {
 struct DrmDevice {
     /// Shared by all outputs of a card: only one open file can be the DRM master.
     file: Arc<File>,
-    #[cfg_attr(not(feature = "slint-ui"), allow(dead_code))]
+    #[cfg_attr(not(feature = "wasm-ui-state"), allow(dead_code))]
     id: String,
     ui_only: bool,
     ui_debug_overlay: bool,
     ui_wasm_state: bool,
     ui_wasm_guest: PathBuf,
+    ui_wasm_renderer: PathBuf,
     transform: OutputTransform,
     touch_rotation: u16,
     front: ScanoutBuffer,
@@ -1088,10 +1113,10 @@ impl DrmDevice {
             );
             ui_wasm_state = false;
         }
-        #[cfg(not(feature = "slint-ui-wasm-state"))]
+        #[cfg(not(feature = "wasm-ui-state"))]
         if ui_wasm_state {
             warn!(
-                "{} output {} requested ui_wasm_state but this build has no slint-ui-wasm-state feature; UI disabled",
+                "{} output {} requested ui_wasm_state but this build has no wasm-ui-state feature; UI disabled",
                 NAME, config.id
             );
             ui_wasm_state = false;
@@ -1129,6 +1154,7 @@ impl DrmDevice {
             id: config.id.clone(),
             ui_wasm_state,
             ui_wasm_guest: config.ui_wasm_guest.clone(),
+            ui_wasm_renderer: config.ui_wasm_renderer.clone(),
             ui_only: config.ui_only,
             ui_debug_overlay: config.ui_debug_overlay,
             transform: OutputTransform::new(rotation),
@@ -1195,9 +1221,9 @@ impl DrmDevice {
         } else {
             self.last_unscaled_mismatch = None;
         }
-        #[cfg(feature = "slint-ui")]
+        #[cfg(feature = "wasm-ui-state")]
         let ui_id = self.id.clone();
-        #[cfg(feature = "slint-ui")]
+        #[cfg(feature = "wasm-ui-state")]
         let ui_enabled = ui_enabled_for(&ui_id);
         let target_fb_id = {
             let target = if self.active_front {
@@ -1238,7 +1264,7 @@ impl DrmDevice {
                     dst[off..off + 4].copy_from_slice(&pixel);
                 }
             }
-            #[cfg(feature = "slint-ui")]
+            #[cfg(feature = "wasm-ui-state")]
             if ui_enabled {
                 render_and_composite_ui(
                     &ui_id,
@@ -1251,6 +1277,7 @@ impl DrmDevice {
                     self.ui_debug_overlay,
                     self.ui_wasm_state,
                     &self.ui_wasm_guest,
+                    &self.ui_wasm_renderer,
                 );
             }
             target.fb_id
@@ -1330,7 +1357,7 @@ impl DrmDevice {
         }
     }
 
-    #[cfg(feature = "slint-ui")]
+    #[cfg(feature = "wasm-ui-state")]
     fn render_ui_only_frame(&mut self) {
         if !self.ui_only || !ui_enabled_for(&self.id) {
             return;
@@ -1361,6 +1388,7 @@ impl DrmDevice {
                 self.ui_debug_overlay,
                 self.ui_wasm_state,
                 &self.ui_wasm_guest,
+                &self.ui_wasm_renderer,
             );
             target.fb_id
         };
@@ -1491,25 +1519,25 @@ fn ioctl_fd<T>(fd: RawFd, request: libc::c_ulong, data: &mut T) -> std::io::Resu
 
 static DEVICES: LazyLock<Mutex<Vec<ConfiguredOutput>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 static UI_GENERATION: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 static UI_ONLY_RUNNING: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 static UI_OUTPUTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-#[cfg(feature = "slint-ui-wasm-state")]
+#[cfg(feature = "wasm-ui-state")]
 static UI_OUTPUT_DESCRIPTORS: LazyLock<Mutex<HashMap<String, crate::ui_wasm::RuntimeOutput>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-#[cfg(feature = "slint-ui-wasm-state")]
+#[cfg(feature = "wasm-ui-state")]
 static UI_OUTPUT_ROUTER: LazyLock<Arc<Mutex<crate::ui_wasm::UiOutputRouter>>> =
     LazyLock::new(|| Arc::new(Mutex::new(crate::ui_wasm::UiOutputRouter::default())));
 
-#[cfg(feature = "slint-ui-wasm-state")]
+#[cfg(feature = "wasm-ui-state")]
 pub(crate) fn ui_output_router() -> Arc<Mutex<crate::ui_wasm::UiOutputRouter>> {
     UI_OUTPUT_ROUTER.clone()
 }
 
-#[cfg(feature = "slint-ui-wasm-state")]
+#[cfg(feature = "wasm-ui-state")]
 pub(crate) fn runtime_outputs() -> Vec<crate::ui_wasm::RuntimeOutput> {
     UI_OUTPUT_DESCRIPTORS
         .lock()
@@ -1517,56 +1545,56 @@ pub(crate) fn runtime_outputs() -> Vec<crate::ui_wasm::RuntimeOutput> {
         .unwrap_or_default()
 }
 
-#[cfg(not(feature = "slint-ui-wasm-state"))]
+#[cfg(not(feature = "wasm-ui-state"))]
 pub(crate) fn runtime_outputs() -> Vec<()> {
     Vec::new()
 }
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 static UI_LAYOUTS: LazyLock<Mutex<HashMap<String, UiOverlayLayout>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 static UI_INPUT: LazyLock<Mutex<HashMap<String, VecDeque<QueuedUiPointer>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 static UI_CLICK_STATES: LazyLock<Mutex<HashMap<String, crate::ui_engine::ClickState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 #[derive(Clone, Copy, Debug)]
 struct QueuedUiPointer {
     generation: u64,
     event: crate::ui_engine::UiPointerEvent,
 }
 
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 struct UiOverlayState {
     generation: u64,
     engine: Option<crate::ui_engine::WasmUiEngine>,
     last_pointer: Option<crate::ui_engine::UiPointerEvent>,
-    #[cfg(feature = "slint-ui-wasm-state")]
+    #[cfg(feature = "wasm-ui-state")]
     wasm: Option<crate::ui_wasm::WasmUiStateScript>,
-    #[cfg(feature = "slint-ui-wasm-state")]
+    #[cfg(feature = "wasm-ui-state")]
     wasm_tick: u32,
 }
 
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 thread_local! {
     static UI_OVERLAYS: RefCell<HashMap<String, UiOverlayState>> =
         RefCell::new(HashMap::new());
 }
 
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 fn clear_ui_state() {
     UI_ONLY_RUNNING.store(false, Ordering::Release);
     UI_GENERATION.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut outputs) = UI_OUTPUTS.lock() {
         outputs.clear();
     }
-    #[cfg(feature = "slint-ui-wasm-state")]
+    #[cfg(feature = "wasm-ui-state")]
     if let Ok(mut descriptors) = UI_OUTPUT_DESCRIPTORS.lock() {
         descriptors.clear();
     }
-    #[cfg(feature = "slint-ui-wasm-state")]
+    #[cfg(feature = "wasm-ui-state")]
     if let Ok(mut router) = UI_OUTPUT_ROUTER.lock() {
         router.clear_guests();
         router.set_outputs(std::iter::empty());
@@ -1582,13 +1610,13 @@ fn clear_ui_state() {
     }
 }
 
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 fn start_ui_only_renderer() {
     if UI_ONLY_RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
     if let Err(err) = std::thread::Builder::new()
-        .name("slint-ui".to_string())
+        .name("wasm-ui".to_string())
         .spawn(|| {
             while UI_ONLY_RUNNING.load(Ordering::Acquire) {
                 if let Ok(mut devices) = DEVICES.lock() {
@@ -1601,15 +1629,12 @@ fn start_ui_only_renderer() {
         })
     {
         UI_ONLY_RUNNING.store(false, Ordering::Release);
-        warn!(
-            "{} failed to start standalone Slint renderer: {}",
-            NAME, err
-        );
+        warn!("{} failed to start standalone WASM renderer: {}", NAME, err);
     }
 }
 
-/// Returns whether the Slint UI is active on the output with this id.
-#[cfg(feature = "slint-ui")]
+/// Returns whether the WASM UI is active on the output with this id.
+#[cfg(feature = "wasm-ui-state")]
 pub fn ui_enabled_for(id: &str) -> bool {
     if UI_OUTPUTS
         .lock()
@@ -1618,14 +1643,14 @@ pub fn ui_enabled_for(id: &str) -> bool {
     {
         return true;
     }
-    #[cfg(feature = "slint-ui-wasm-state")]
+    #[cfg(feature = "wasm-ui-state")]
     if let Ok(router) = UI_OUTPUT_ROUTER.lock() {
         return !router.compose_z_order(id).is_empty();
     }
     false
 }
 
-#[cfg(feature = "slint-ui-wasm-state")]
+#[cfg(feature = "wasm-ui-state")]
 fn ui_guest_for_output(id: &str) -> Option<String> {
     UI_OUTPUT_ROUTER.lock().ok().and_then(|router| {
         router
@@ -1637,7 +1662,7 @@ fn ui_guest_for_output(id: &str) -> Option<String> {
 }
 
 /// Returns the latest validated guest layout for native touch hit-testing.
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 pub(crate) fn ui_layout_for(id: &str) -> UiOverlayLayout {
     UI_LAYOUTS
         .lock()
@@ -1646,9 +1671,9 @@ pub(crate) fn ui_layout_for(id: &str) -> UiOverlayLayout {
         .unwrap_or_else(UiOverlayLayout::empty)
 }
 
-/// Queues a pointer event for the Slint UI of an output. It is dispatched on the video worker
+/// Queues a pointer event for the WASM UI of an output. It is dispatched on the video worker
 /// thread that renders the UI.
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 pub fn queue_ui_pointer(id: &str, event: crate::ui_engine::UiPointerEvent) {
     let generation = UI_GENERATION.load(Ordering::Acquire);
     let Ok(mut input) = UI_INPUT.lock() else {
@@ -1690,7 +1715,7 @@ pub fn queue_ui_pointer(id: &str, event: crate::ui_engine::UiPointerEvent) {
     }
 }
 
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 fn ui_click_count(id: &str) -> i32 {
     UI_CLICK_STATES
         .lock()
@@ -1699,7 +1724,7 @@ fn ui_click_count(id: &str) -> i32 {
         .unwrap_or(0)
 }
 
-#[cfg(feature = "slint-ui")]
+#[cfg(feature = "wasm-ui-state")]
 fn render_and_composite_ui(
     id: &str,
     dst: &mut [u8],
@@ -1711,11 +1736,12 @@ fn render_and_composite_ui(
     debug_overlay: bool,
     wasm_state: bool,
     wasm_guest: &Path,
+    wasm_renderer: &Path,
 ) {
     let generation = UI_GENERATION.load(Ordering::Acquire);
-    #[cfg(feature = "slint-ui-wasm-state")]
+    #[cfg(feature = "wasm-ui-state")]
     let guest_id = ui_guest_for_output(id);
-    #[cfg(not(feature = "slint-ui-wasm-state"))]
+    #[cfg(not(feature = "wasm-ui-state"))]
     let guest_id = Some(id.to_string());
     let Some(guest_id) = guest_id else {
         if let Ok(mut layouts) = UI_LAYOUTS.lock() {
@@ -1740,7 +1766,7 @@ fn render_and_composite_ui(
         let mut overlays = overlays.borrow_mut();
         overlays.retain(|_, state| state.generation == generation);
         let state = overlays.entry(guest_id.clone()).or_insert_with(|| {
-            #[cfg(feature = "slint-ui-wasm-state")]
+            #[cfg(feature = "wasm-ui-state")]
             let wasm = if wasm_state && !wasm_guest.as_os_str().is_empty() {
                 match crate::ui_wasm::WasmUiStateScript::load_with_router(
                     wasm_guest,
@@ -1753,7 +1779,7 @@ fn render_and_composite_ui(
                             "{} output {}: failed to load UI WASM guest {}: {}; overlay disabled",
                             NAME, id, wasm_guest.display(), err
                         );
-                        #[cfg(feature = "slint-ui-wasm-state")]
+                        #[cfg(feature = "wasm-ui-state")]
                         if let Ok(mut router) = UI_OUTPUT_ROUTER.lock() {
                             router.remove_guest(&guest_id);
                         }
@@ -1769,21 +1795,22 @@ fn render_and_composite_ui(
                 }
                 None
             };
-            #[cfg(not(feature = "slint-ui-wasm-state"))]
+            #[cfg(not(feature = "wasm-ui-state"))]
             let wasm = {
                 let _ = (wasm_state, wasm_guest);
                 None
             };
             let physical_size = physical_size_for_output((width, height), transform);
             let engine = wasm.as_ref().and_then(|_| {
-                match crate::ui_engine::WasmUiEngine::new(
+                match crate::ui_engine::WasmUiEngine::new_with_renderer_path(
                     physical_size.0 as u32,
                     physical_size.1 as u32,
+                    (!wasm_renderer.as_os_str().is_empty()).then_some(wasm_renderer),
                 ) {
                     Ok(engine) => Some(engine),
                     Err(err) => {
                         warn!(
-                            "{} output {}: failed to create generic Slint UI: {}; overlay disabled",
+                            "{} output {}: failed to create dual-WASM UI: {}; overlay disabled",
                             NAME, id, err
                         );
                         None
@@ -1799,9 +1826,9 @@ fn render_and_composite_ui(
                 generation,
                 engine,
                 last_pointer: None,
-                #[cfg(feature = "slint-ui-wasm-state")]
+                #[cfg(feature = "wasm-ui-state")]
                 wasm,
-                #[cfg(feature = "slint-ui-wasm-state")]
+                #[cfg(feature = "wasm-ui-state")]
                 wasm_tick: 0,
             }
         });
@@ -1810,7 +1837,7 @@ fn render_and_composite_ui(
         if let Some(engine) = state.engine.as_mut() {
             if let Err(err) = engine.resize(physical_size.0 as u32, physical_size.1 as u32) {
                 warn!(
-                    "{} output {}: failed to resize generic Slint UI to {}x{}: {}; overlay disabled",
+                    "{} output {}: failed to resize dual-WASM UI to {}x{}: {}; overlay disabled",
                     NAME, id, physical_size.0, physical_size.1, err
                 );
                 if let Ok(mut outputs) = UI_OUTPUTS.lock() {
@@ -1823,7 +1850,7 @@ fn render_and_composite_ui(
             }
         }
         state.last_pointer = events.last().copied().or(state.last_pointer);
-        #[cfg(feature = "slint-ui-wasm-state")]
+        #[cfg(feature = "wasm-ui-state")]
         if let Some(script) = state.wasm.as_mut() {
             let outputs = UI_OUTPUT_DESCRIPTORS
                 .lock()
@@ -1871,7 +1898,7 @@ fn render_and_composite_ui(
             if failed {
                 state.wasm = None;
                 state.engine = None;
-                #[cfg(feature = "slint-ui-wasm-state")]
+                #[cfg(feature = "wasm-ui-state")]
                 if let Ok(mut router) = UI_OUTPUT_ROUTER.lock() {
                     router.remove_guest(&guest_id);
                 }
@@ -1881,7 +1908,7 @@ fn render_and_composite_ui(
             }
         }
 
-        #[cfg(feature = "slint-ui-wasm-state")]
+        #[cfg(feature = "wasm-ui-state")]
         if UI_OUTPUT_ROUTER
             .lock()
             .ok()
@@ -1901,9 +1928,9 @@ fn render_and_composite_ui(
             }
             return;
         };
-        #[cfg(feature = "slint-ui-wasm-state")]
+        #[cfg(feature = "wasm-ui-state")]
         let layout = state.wasm.as_ref().and_then(|script| script.state().layout);
-        #[cfg(not(feature = "slint-ui-wasm-state"))]
+        #[cfg(not(feature = "wasm-ui-state"))]
         let layout: Option<crate::ui_layout::LayoutTree> = None;
         let Some(layout) = layout else {
             if let Ok(mut layouts) = UI_LAYOUTS.lock() {
@@ -1911,22 +1938,16 @@ fn render_and_composite_ui(
             }
             return;
         };
-        #[cfg(feature = "slint-ui-wasm-state")]
-        let assets = state.wasm.as_ref().map(|script| script.asset_registry());
-        #[cfg(not(feature = "slint-ui-wasm-state"))]
-        let assets = None;
-        if let Some(assets) = assets.as_ref() {
-            engine.set_assets(assets);
-        }
         let mut active_layout = UiOverlayLayout::from_model(layout);
-        engine.set_layout_with_assets(&active_layout.model, physical_size, assets.as_ref());
+        engine.set_layout(&active_layout.model, physical_size);
+        #[cfg(feature = "wasm-ui-state")]
+        if let Some(script) = state.wasm.as_ref() {
+            engine.set_transport_state_key(script.render_state_key());
+        }
         active_layout.keyboard_visible = engine.keyboard_visible();
         if let Ok(mut layouts) = UI_LAYOUTS.lock() {
             layouts.insert(id.to_string(), active_layout);
         }
-        let frame = engine.render();
-        let source_size = (frame.width as usize, frame.height as usize);
-        let pixels = &frame.pixels;
         let geometry = overlay_geometry_for_layout(
             (width, height),
             transform,
@@ -1936,25 +1957,39 @@ fn render_and_composite_ui(
                 .and_then(|layouts| layouts.get(id).cloned())
                 .unwrap_or_else(UiOverlayLayout::empty),
         );
-        debug_assert_eq!(source_size, physical_size);
-        composite_premultiplied_overlay(
-            dst,
-            pitch,
-            (width, height),
-            geometry.scanout_origin,
-            (width, height),
-            |x, y| {
-                let (source_x, source_y) =
-                    scanout_pixel_to_physical((width, height), transform, x, y);
-                let pixel = pixels[source_y * source_size.0 + source_x];
-                PremultipliedRgba {
-                    red: pixel.red,
-                    green: pixel.green,
-                    blue: pixel.blue,
-                    alpha: pixel.alpha,
-                }
-            },
-        );
+        if engine
+            .with_rendered_frame(|rendered| {
+                let source_size = (rendered.width as usize, rendered.height as usize);
+                debug_assert_eq!(source_size, physical_size);
+                let dirty = (transform.rotation() == 0)
+                    .then_some(rendered.dirty)
+                    .unwrap_or_else(DirtyRegion::full);
+                composite_premultiplied_overlay_dirty(
+                    dst,
+                    pitch,
+                    (width, height),
+                    geometry.scanout_origin,
+                    (width, height),
+                    dirty,
+                    |x, y| {
+                        let (source_x, source_y) =
+                            scanout_pixel_to_physical((width, height), transform, x, y);
+                        let [red, green, blue, alpha] = rendered.rgba(source_x, source_y);
+                        PremultipliedRgba {
+                            red,
+                            green,
+                            blue,
+                            alpha,
+                        }
+                    },
+                );
+            })
+            .is_none()
+        {
+            if let Ok(mut layouts) = UI_LAYOUTS.lock() {
+                layouts.remove(id);
+            }
+        }
         let _ = (debug_overlay, touch_rotation);
     });
 }
@@ -1979,7 +2014,7 @@ pub struct OutputConfig {
     pub rotation: u16,
     pub scaling: bool,
     pub crop: Option<Crop>,
-    /// Optional Slint UI composited over the video (HDMI outputs only).
+    /// Optional WASM UI composited over the video (HDMI outputs only).
     /// Render the generic WASM UI without requiring a video channel.
     pub ui_only: bool,
     /// Draw touch/debug diagnostics on a standalone local UI output.
@@ -1988,13 +2023,15 @@ pub struct OutputConfig {
     pub ui_wasm_state: bool,
     /// WASM component path; an empty path disables the guest at runtime.
     pub ui_wasm_guest: PathBuf,
+    /// Optional renderer component path; unavailable paths use the in-process fallback.
+    pub ui_wasm_renderer: PathBuf,
     /// Compose the guest into the decoded video frame instead of this DRM scanout.
     pub ui_wasm_video_overlay: bool,
     /// Touchscreen rotation used for local UI diagnostics.
     pub touch_rotation: u16,
 }
 
-#[cfg(feature = "slint-ui-wasm-state")]
+#[cfg(feature = "wasm-ui-state")]
 fn video_overlay_runtime_descriptor(
     config: &OutputConfig,
 ) -> Option<crate::ui_wasm::RuntimeOutput> {
@@ -2023,11 +2060,11 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
         return vec![None; configs.len()];
     };
     devices.clear();
-    #[cfg(feature = "slint-ui")]
+    #[cfg(feature = "wasm-ui-state")]
     clear_ui_state();
     let mut sizes = Vec::with_capacity(configs.len());
     let mut cards: Vec<(PathBuf, Arc<File>)> = Vec::new();
-    #[cfg(feature = "slint-ui")]
+    #[cfg(feature = "wasm-ui-state")]
     let mut standalone_ui = false;
     for config in configs {
         let rotation = match config.rotation {
@@ -2040,7 +2077,7 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
                 0
             }
         };
-        #[cfg(feature = "slint-ui-wasm-state")]
+        #[cfg(feature = "wasm-ui-state")]
         if let Some(descriptor) = video_overlay_runtime_descriptor(&config) {
             let size = (descriptor.width as usize, descriptor.height as usize);
             info!(
@@ -2085,7 +2122,7 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
                     config.path.display()
                 );
                 sizes.push(Some((device.width, device.height)));
-                #[cfg(feature = "slint-ui-wasm-state")]
+                #[cfg(feature = "wasm-ui-state")]
                 if let Ok(mut descriptors) = UI_OUTPUT_DESCRIPTORS.lock() {
                     descriptors.insert(
                         config.id.clone(),
@@ -2104,7 +2141,7 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
                         },
                     );
                 }
-                #[cfg(feature = "slint-ui")]
+                #[cfg(feature = "wasm-ui-state")]
                 if device.ui_wasm_state
                     && !config.ui_wasm_video_overlay
                     && !device.ui_wasm_guest.as_os_str().is_empty()
@@ -2112,12 +2149,12 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
                     if let Ok(mut outputs) = UI_OUTPUTS.lock() {
                         outputs.insert(config.id.clone());
                     }
-                    #[cfg(feature = "slint-ui-wasm-state")]
+                    #[cfg(feature = "wasm-ui-state")]
                     if let Ok(mut router) = UI_OUTPUT_ROUTER.lock() {
                         router.register_guest_on_output(config.id.clone(), config.id.clone(), 0);
                     }
                     info!(
-                        "{} output {}: generic WASM Slint UI composited on {}",
+                        "{} output {}: generic WASM UI composited on {}",
                         NAME, config.id, device.id
                     );
                     standalone_ui |= device.ui_only;
@@ -2139,13 +2176,13 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
             }
         }
     }
-    #[cfg(feature = "slint-ui-wasm-state")]
+    #[cfg(feature = "wasm-ui-state")]
     if let (Ok(descriptors), Ok(mut router)) =
         (UI_OUTPUT_DESCRIPTORS.lock(), UI_OUTPUT_ROUTER.lock())
     {
         router.set_outputs(descriptors.values().cloned());
     }
-    #[cfg(feature = "slint-ui")]
+    #[cfg(feature = "wasm-ui-state")]
     if standalone_ui {
         start_ui_only_renderer();
     }
@@ -2156,7 +2193,7 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
 pub fn disable() {
     if let Ok(mut devices) = DEVICES.lock() {
         devices.clear();
-        #[cfg(feature = "slint-ui")]
+        #[cfg(feature = "wasm-ui-state")]
         clear_ui_state();
     }
 }
@@ -2438,7 +2475,7 @@ mod tests {
         assert!(!connector_type_is_hdmi(16));
     }
 
-    #[cfg(feature = "slint-ui-wasm-state")]
+    #[cfg(feature = "wasm-ui-state")]
     fn test_output_config(ui_wasm_video_overlay: bool, channel: Option<u8>) -> OutputConfig {
         OutputConfig {
             id: if ui_wasm_video_overlay {
@@ -2459,12 +2496,13 @@ mod tests {
             ui_debug_overlay: false,
             ui_wasm_state: true,
             ui_wasm_guest: PathBuf::from("/definitely/missing/ui.wasm"),
+            ui_wasm_renderer: PathBuf::new(),
             ui_wasm_video_overlay,
             touch_rotation: 90,
         }
     }
 
-    #[cfg(feature = "slint-ui-wasm-state")]
+    #[cfg(feature = "wasm-ui-state")]
     #[test]
     fn video_overlay_registers_descriptor_without_drm_and_physical_output_still_requires_open() {
         let overlay = test_output_config(true, Some(0x01));
@@ -2534,7 +2572,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "slint-ui")]
+    #[cfg(feature = "wasm-ui-state")]
     #[test]
     fn visible_keyboard_captures_only_its_bottom_region() {
         let output = (320, 600);
@@ -2599,7 +2637,7 @@ mod tests {
         assert_eq!(snapshot.hit_test(550.0, 20.0), Some("button"));
     }
 
-    #[cfg(feature = "slint-ui")]
+    #[cfg(feature = "wasm-ui-state")]
     #[test]
     fn local_ui_click_state_survives_render_lifecycle() {
         let id = "click-state-lifecycle-test";

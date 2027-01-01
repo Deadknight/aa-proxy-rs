@@ -64,35 +64,6 @@ fn main() {
 
     #[cfg(feature = "cvi")]
     build_cvi();
-
-    #[cfg(feature = "slint-ui")]
-    build_slint_ui();
-}
-
-/// Compiles the optional generic Slint WASM host for the software renderer.
-/// Only built when the `slint-ui` feature is enabled, so the default build does not need
-/// `slint-build` or any Slint dependencies.
-#[cfg(feature = "slint-ui")]
-fn build_slint_ui() {
-    println!("cargo:rerun-if-changed=ui/wasm_host.slint");
-    println!("cargo:rerun-if-changed=wit/ui-state/world.wit");
-    // Slint 1.13's macOS fontdb does not assign a SansSerif alias. Select a
-    // system font explicitly so Material's rem-based typography can be embedded
-    // for the software renderer during cross-platform builds.
-    if cfg!(target_os = "macos")
-        && std::env::var_os("SLINT_DEFAULT_FONT").is_none()
-        && std::path::Path::new("/System/Library/Fonts/Supplemental/Arial.ttf").exists()
-    {
-        std::env::set_var(
-            "SLINT_DEFAULT_FONT",
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-        );
-    }
-    let config = slint_build::CompilerConfiguration::new()
-        .with_style("material".into())
-        .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer);
-    slint_build::compile_with_config("ui/wasm_host.slint", config)
-        .expect("failed to compile generic Slint WASM host");
 }
 
 /// Builds the C layer for the Sophgo SG2000/SG2002 hardware codec (`cvi` feature) and links the

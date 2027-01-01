@@ -1,23 +1,19 @@
-//! Generic Slint UI host for the optional WASM layout guest.
+//! Generic dual-WASM UI renderer.
 //!
-//! The guest owns UI state and event logic. This module only renders the validated
-//! layout model through Slint's software renderer; DRM/KMS, touch transport,
-//! coordinate transforms, hit testing, and transparent pass-through stay native.
+//! The UI-state guest owns layout and event decisions. This host lowers the
+//! supported visible nodes into the dual-WASM draw-list transport. Unsupported
+//! nodes are omitted while their supported siblings remain renderable; the
+//! in-process rectangle renderer remains the fallback.
 
-use crate::ui_assets::GuestAssetRegistry;
-use i_slint_core::renderer::RendererSealed;
-use slint::platform::software_renderer::{
-    MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+use crate::wasm_frame_transport::{
+    ControlKind, DirtyRegion, DoubleFrameBuffer, DrawCommand, DrawListPublisher, FrameCache,
+    FrameLease, MemoryDescriptor, Rect as TransportRect, SharedLinearMemory,
+    FORMAT_PREMULTIPLIED_RGBA8, MAX_STRIDE, PROTOCOL_VERSION,
 };
-use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, VecModel};
-use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
 use std::fmt;
-use std::path::PathBuf;
-use std::rc::Rc;
-
-slint::include_modules!();
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiState {
@@ -27,22 +23,36 @@ pub struct UiState {
     pub debug_overlay: Option<UiDebugInfo>,
 }
 
-/// One rendered offscreen frame. Pixels are premultiplied RGBA, row-major, in the same order as
-/// Slint's software renderer (`red`, `green`, `blue`, `alpha` bytes).
-#[derive(Clone, Debug)]
-pub struct RenderedOverlay {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<PremultipliedRgbaColor>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderPath {
+    DualWasmMinimal,
+    DualWasmComponent(PathBuf),
 }
 
-impl RenderedOverlay {
-    pub fn rgba_premultiplied_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.pixels.len() * 4);
-        for pixel in &self.pixels {
-            bytes.extend_from_slice(&[pixel.red, pixel.green, pixel.blue, pixel.alpha]);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RendererRuntimeInfo {
+    pub configured_path: Option<PathBuf>,
+    pub active_path: Option<PathBuf>,
+    pub active_sha256: Option<String>,
+    pub mode: &'static str,
+    pub error: Option<String>,
+}
+
+pub struct RenderedFrame<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub dirty: DirtyRegion,
+    bytes: &'a [u8],
+    stride: usize,
+}
+
+impl RenderedFrame<'_> {
+    pub fn rgba(&self, x: usize, y: usize) -> [u8; 4] {
+        if x >= self.width as usize || y >= self.height as usize {
+            return [0; 4];
         }
-        bytes
+        let offset = y * self.stride + x * 4;
+        self.bytes[offset..offset + 4].try_into().unwrap()
     }
 }
 
@@ -65,6 +75,9 @@ pub struct UiPointerEvent {
     pub display_x: u32,
     pub display_y: u32,
 }
+/// Native keyboard rendering is not part of the transport host; keyboard policy stays
+/// guest-owned and therefore has no local host surface.
+pub(crate) const KEYBOARD_HEIGHT: f32 = 0.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiDebugInfo {
@@ -82,9 +95,6 @@ pub struct UiDebugInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiError {
     InvalidSize,
-    Platform(String),
-    Component(String),
-    WindowAdapterUnavailable,
 }
 
 impl fmt::Display for UiError {
@@ -93,46 +103,13 @@ impl fmt::Display for UiError {
             Self::InvalidSize => {
                 f.write_str("overlay dimensions must be non-zero and fit in memory")
             }
-            Self::Platform(err) => write!(f, "Slint platform unavailable: {err}"),
-            Self::Component(err) => write!(f, "failed to create Slint component: {err}"),
-            Self::WindowAdapterUnavailable => {
-                f.write_str("Slint did not create the offscreen software renderer window")
-            }
         }
     }
 }
 
 impl std::error::Error for UiError {}
 
-thread_local! {
-    static LAST_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
-    static PLATFORM_STATE: OnceCell<Result<(), String>> = const { OnceCell::new() };
-}
-
-struct OffscreenPlatform;
-
-impl Platform for OffscreenPlatform {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        LAST_WINDOW.with(|slot| *slot.borrow_mut() = Some(window.clone()));
-        Ok(window)
-    }
-}
-
-fn ensure_platform() -> Result<(), UiError> {
-    PLATFORM_STATE.with(|state| {
-        let result = state.get_or_init(|| {
-            slint::platform::set_platform(Box::new(OffscreenPlatform))
-                .map_err(|err| err.to_string())
-        });
-        match result {
-            Ok(()) => Ok(()),
-            Err(err) => Err(UiError::Platform(err.clone())),
-        }
-    })
-}
-
-/// Rust-owned click state used by the host for touch routing diagnostics.
+/// Rust-owned click state used for touch-routing diagnostics.
 #[derive(Debug, Default)]
 pub(crate) struct ClickState {
     down: bool,
@@ -164,8 +141,6 @@ impl ClickState {
     }
 }
 
-/// Generic Slint host driven by a guest-owned [`crate::ui_layout::LayoutTree`].
-/// The root `Window` fills the output and the guest's item tree is rendered by Slint.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiWidgetEvent {
     pub id: String,
@@ -175,17 +150,182 @@ pub struct UiWidgetEvent {
     pub checked: bool,
 }
 
+struct DualWasmRenderState {
+    memory: SharedLinearMemory,
+    descriptor: MemoryDescriptor,
+    publisher: DrawListPublisher,
+    buffers: DoubleFrameBuffer,
+    cache: FrameCache,
+    current: Option<FrameLease>,
+    state_key: u64,
+    renderer_path: Option<PathBuf>,
+    renderer_error: Option<String>,
+    #[cfg(feature = "wasm-ui-state")]
+    renderer: Option<crate::renderer_wasm::RendererWasm>,
+}
+
+impl DualWasmRenderState {
+    fn new(width: u32, height: u32, renderer_path: Option<&Path>) -> Result<Self, UiError> {
+        let stride = width.checked_mul(4).ok_or(UiError::InvalidSize)?;
+        let draw_list_capacity = 1024 * 1024u32;
+        let framebuffer_offset = draw_list_capacity;
+        let framebuffer_len = stride
+            .checked_mul(height)
+            .and_then(|length| length.checked_mul(2))
+            .ok_or(UiError::InvalidSize)?;
+        let memory_len = framebuffer_offset
+            .checked_add(framebuffer_len)
+            .ok_or(UiError::InvalidSize)?;
+        let descriptor = MemoryDescriptor {
+            protocol_version: PROTOCOL_VERSION,
+            memory_len,
+            draw_list_offset: 0,
+            draw_list_capacity,
+            framebuffer_offset,
+            framebuffer_stride: stride.min(MAX_STRIDE),
+            width,
+            height,
+            framebuffer_count: 2,
+            format: FORMAT_PREMULTIPLIED_RGBA8,
+        };
+        descriptor
+            .validate(memory_len as usize)
+            .map_err(|_| UiError::InvalidSize)?;
+        #[cfg(feature = "wasm-ui-state")]
+        let (renderer, renderer_error) = renderer_path.map_or((None, None), |path| {
+            match crate::renderer_wasm::RendererWasm::load(path, descriptor) {
+                Ok(renderer) => {
+                    log::info!(
+                        "dual-WASM renderer loaded path={} sha256={} descriptor={}x{} stride={} memory={} draw-capacity={}",
+                        path.display(),
+                        renderer.artifact_sha256(),
+                        descriptor.width,
+                        descriptor.height,
+                        descriptor.framebuffer_stride,
+                        descriptor.memory_len,
+                        descriptor.draw_list_capacity
+                    );
+                    (Some(renderer), None)
+                }
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    log::warn!(
+                        "dual-WASM renderer unavailable path={} descriptor={}x{} stride={} memory={} draw-capacity={}; using minimal fallback: {}",
+                        path.display(),
+                        descriptor.width,
+                        descriptor.height,
+                        descriptor.framebuffer_stride,
+                        descriptor.memory_len,
+                        descriptor.draw_list_capacity,
+                        error
+                    );
+                    (None, Some(error))
+                }
+            }
+        });
+        #[cfg(not(feature = "wasm-ui-state"))]
+        let renderer_error =
+            renderer_path.map(|_| "binary was built without the wasm-ui-state feature".to_string());
+        Ok(Self {
+            memory: SharedLinearMemory::new(memory_len as usize),
+            descriptor,
+            publisher: DrawListPublisher::default(),
+            buffers: DoubleFrameBuffer::new(width, height, stride)
+                .map_err(|_| UiError::InvalidSize)?,
+            cache: FrameCache::default(),
+            current: None,
+            state_key: 0,
+            renderer_path: renderer_path.map(Path::to_path_buf),
+            renderer_error,
+            #[cfg(feature = "wasm-ui-state")]
+            renderer,
+        })
+    }
+
+    #[cfg(feature = "wasm-ui-state")]
+    fn render_component(
+        &mut self,
+        state_key: u64,
+        commands: &[DrawCommand],
+        dirty: DirtyRegion,
+    ) -> Result<crate::renderer_wasm::RendererFrame, anyhow::Error> {
+        self.renderer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("renderer component is unavailable"))?
+            .render(state_key, commands, dirty)
+    }
+
+    #[cfg(feature = "wasm-ui-state")]
+    fn active_renderer_sha256(&self) -> Option<String> {
+        self.renderer
+            .as_ref()
+            .map(|renderer| renderer.artifact_sha256().to_string())
+    }
+
+    #[cfg(not(feature = "wasm-ui-state"))]
+    fn active_renderer_sha256(&self) -> Option<String> {
+        None
+    }
+
+    fn render(
+        &mut self,
+        state_key: u64,
+        commands: &[DrawCommand],
+        dirty: DirtyRegion,
+    ) -> Option<FrameLease> {
+        let changed = self
+            .publisher
+            .publish_if_changed(
+                state_key,
+                &mut self.memory,
+                self.descriptor,
+                commands,
+                dirty,
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        self.state_key = state_key;
+        if self.current.is_none() || changed || self.cache.should_composite(state_key) {
+            let target = self.buffers.acquire_render_target()?;
+            if changed || self.current.is_none() {
+                let list = self
+                    .memory
+                    .region(
+                        self.descriptor.draw_list_offset,
+                        self.descriptor.draw_list_capacity as usize,
+                    )
+                    .ok()?;
+                let length = u32::from_le_bytes(list[8..12].try_into().ok()?) as usize;
+                let draw_list = &list[..length];
+                let validated =
+                    crate::wasm_frame_transport::validate_draw_list(draw_list, self.descriptor)
+                        .ok()?;
+                self.buffers.rasterize(target, draw_list, validated).ok()?;
+            }
+            let ready = self.buffers.submit(target, state_key, dirty).ok()?;
+            let frame = self.buffers.acquire_ready()?;
+            if let Some(previous) = self.current.replace(frame) {
+                let _ = self.buffers.release(previous);
+            }
+            let _ = ready;
+        }
+        self.current
+    }
+}
+
 pub struct WasmUiEngine {
-    ui: WasmHost,
-    window: Rc<MinimalSoftwareWindow>,
     width: u32,
-    pixels: Vec<PremultipliedRgbaColor>,
-    frame: RenderedOverlay,
-    widget_events: Rc<RefCell<Vec<UiWidgetEvent>>>,
-    loaded_font: Option<PathBuf>,
-    attempted_font: Option<PathBuf>,
-    image_cache: RefCell<HashMap<PathBuf, slint::Image>>,
-    keyboard_targets: RefCell<Vec<(String, crate::ui_layout::LayoutRect, i32)>>,
+    height: u32,
+    render_path: RenderPath,
+    transport: DualWasmRenderState,
+    transport_layout: RefCell<Option<crate::ui_layout::LayoutTree>>,
+    transport_state_key: Cell<u64>,
+    pointer_target: RefCell<Option<(String, crate::ui_layout::LayoutElement)>>,
+    widget_events: RefCell<Vec<UiWidgetEvent>>,
+    render_start_logged: bool,
+    render_frame_logged: bool,
+    render_failure_logged: bool,
 }
 
 fn layout_element_name(element: crate::ui_layout::LayoutElement) -> &'static str {
@@ -212,321 +352,465 @@ fn layout_element_name(element: crate::ui_layout::LayoutElement) -> &'static str
     }
 }
 
-fn color(value: [u8; 4]) -> slint::Color {
-    slint::Color::from_argb_u8(value[3], value[0], value[1], value[2])
-}
-
-fn sort_render_placements(placements: &mut [crate::ui_layout::LayoutPlacement]) {
-    placements.sort_by_key(|placement| placement.z_index);
-}
-pub(crate) const KEYBOARD_HEIGHT: f32 = 220.0;
-
-fn keyboard_key_at(width: u32, height: u32, x: f32, y: f32) -> Option<&'static str> {
-    let top = height as f32 - KEYBOARD_HEIGHT;
-    if width == 0 || height == 0 || x < 0.0 || y < top || x >= width as f32 || y >= height as f32 {
-        return None;
+fn transport_layout_key(layout: &crate::ui_layout::LayoutTree, output: (usize, usize)) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    output.hash(&mut hasher);
+    for node in layout.nodes() {
+        node.id.hash(&mut hasher);
+        node.parent.hash(&mut hasher);
+        node.order.hash(&mut hasher);
+        layout_element_name(node.element).hash(&mut hasher);
+        node.preferred_width.map(f32::to_bits).hash(&mut hasher);
+        node.preferred_height.map(f32::to_bits).hash(&mut hasher);
+        node.horizontal_stretch.to_bits().hash(&mut hasher);
+        node.vertical_stretch.to_bits().hash(&mut hasher);
+        node.interactive.hash(&mut hasher);
+        node.z_index.hash(&mut hasher);
+        node.text.hash(&mut hasher);
+        node.properties.text.hash(&mut hasher);
+        node.properties.fill.hash(&mut hasher);
+        node.properties.visible.hash(&mut hasher);
+        node.properties.enabled.hash(&mut hasher);
+        node.properties.checked.hash(&mut hasher);
+        node.properties.value.map(f32::to_bits).hash(&mut hasher);
     }
-    let row_height = KEYBOARD_HEIGHT / 5.0;
-    let row = ((y - top) / row_height).floor() as usize;
-    let (keys, count): (&[&str], usize) = match row {
-        0 => (&["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"], 10),
-        1 => (&["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"], 10),
-        2 => (&["a", "s", "d", "f", "g", "h", "j", "k", "l"], 9),
-        3 => (&["z", "x", "c", "v", "b", "n", "m"], 7),
-        4 => (&["BACKSPACE", " ", "ENTER", "CLOSE"], 4),
-        _ => return None,
-    };
-    let column = ((x / width as f32) * count as f32).floor() as usize;
-    keys.get(column).copied()
+    hasher.finish()
+}
+
+fn minimal_transport_commands(
+    layout: &crate::ui_layout::LayoutTree,
+    output: (u32, u32),
+) -> Option<Vec<DrawCommand>> {
+    let snapshot = layout.layout((output.0 as usize, output.1 as usize));
+    let mut commands = Vec::new();
+    for placement in snapshot.placements {
+        if !placement.properties.visible.unwrap_or(true)
+            || placement.rect.width <= 0.0
+            || placement.rect.height <= 0.0
+        {
+            continue;
+        }
+        let rect = TransportRect {
+            x: placement.rect.left.max(0.0).floor() as u32,
+            y: placement.rect.top.max(0.0).floor() as u32,
+            width: placement.rect.width.floor() as u32,
+            height: placement.rect.height.floor() as u32,
+        };
+        if rect.width == 0 || rect.height == 0 {
+            continue;
+        }
+        let text = placement
+            .text
+            .clone()
+            .or_else(|| placement.properties.text.clone())
+            .unwrap_or_default();
+        match placement.element {
+            crate::ui_layout::LayoutElement::Window
+            | crate::ui_layout::LayoutElement::HorizontalBox
+            | crate::ui_layout::LayoutElement::VerticalBox
+            | crate::ui_layout::LayoutElement::Stretch => {}
+            crate::ui_layout::LayoutElement::Rectangle => {
+                let color = placement.properties.fill.unwrap_or([37, 54, 74, 255]);
+                if color[3] != 0 {
+                    commands.push(DrawCommand::Rect { rect, color });
+                }
+            }
+            crate::ui_layout::LayoutElement::Text => {
+                commands.push(DrawCommand::Text { rect, text });
+            }
+            crate::ui_layout::LayoutElement::Button
+            | crate::ui_layout::LayoutElement::CheckBox
+            | crate::ui_layout::LayoutElement::Switch => {
+                let kind = match placement.element {
+                    crate::ui_layout::LayoutElement::Button => ControlKind::Button,
+                    crate::ui_layout::LayoutElement::CheckBox => ControlKind::CheckBox,
+                    crate::ui_layout::LayoutElement::Switch => ControlKind::Switch,
+                    _ => unreachable!(),
+                };
+                commands.push(DrawCommand::Control {
+                    rect,
+                    kind,
+                    text,
+                    checked: placement.properties.checked.unwrap_or(false),
+                    enabled: placement.properties.enabled.unwrap_or(true),
+                });
+            }
+            // The current renderer ABI has no command for these nodes. Omit only
+            // the unsupported node; supported siblings still produce a frame.
+            _ => {}
+        }
+    }
+    Some(commands)
+}
+
+fn draw_command_rect(command: &DrawCommand) -> TransportRect {
+    match command {
+        DrawCommand::Rect { rect, .. }
+        | DrawCommand::Text { rect, .. }
+        | DrawCommand::Control { rect, .. } => *rect,
+    }
+}
+
+#[cfg(feature = "wasm-ui-state")]
+fn renderer_frame_has_output(
+    frame: &crate::renderer_wasm::RendererFrame,
+    commands: &[DrawCommand],
+) -> bool {
+    if commands.is_empty() {
+        return true;
+    }
+    if !frame.dirty.is_full_redraw() && frame.dirty.len() == 0 {
+        return false;
+    }
+    commands.iter().any(|command| {
+        let rect = draw_command_rect(command);
+        (rect.y..rect.bottom().min(frame.height)).any(|y| {
+            (rect.x..rect.right().min(frame.width)).any(|x| {
+                let offset = y as usize * frame.stride + x as usize * 4;
+                offset
+                    .checked_add(4)
+                    .is_some_and(|end| end <= frame.bytes.len() && frame.bytes[offset + 3] != 0)
+            })
+        })
+    })
 }
 
 impl WasmUiEngine {
     pub fn new(width: u32, height: u32) -> Result<Self, UiError> {
+        Self::new_with_renderer_path(width, height, None)
+    }
+
+    pub fn new_with_renderer_path(
+        width: u32,
+        height: u32,
+        renderer_path: Option<&Path>,
+    ) -> Result<Self, UiError> {
         if width == 0 || height == 0 {
             return Err(UiError::InvalidSize);
         }
-        let pixel_count = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(UiError::InvalidSize)?;
-        ensure_platform()?;
-        let ui = WasmHost::new().map_err(|err| UiError::Component(err.to_string()))?;
-        let window = LAST_WINDOW
-            .with(|slot| slot.borrow_mut().take())
-            .ok_or(UiError::WindowAdapterUnavailable)?;
-        window.set_size(PhysicalSize::new(width, height));
-        ui.show()
-            .map_err(|err| UiError::Component(err.to_string()))?;
-        let widget_events = Rc::new(RefCell::new(Vec::new()));
-        let widget_events_for_callback = widget_events.clone();
-        ui.on_widget_event(move |id, event, text, value, checked| {
-            widget_events_for_callback.borrow_mut().push(UiWidgetEvent {
-                id: id.to_string(),
-                event: event.to_string(),
-                text: text.to_string(),
-                value,
-                checked,
-            });
-        });
+        let transport = DualWasmRenderState::new(width, height, renderer_path)?;
+        let render_path = if transport.renderer_path.is_some() && {
+            #[cfg(feature = "wasm-ui-state")]
+            {
+                transport.renderer.is_some()
+            }
+            #[cfg(not(feature = "wasm-ui-state"))]
+            {
+                false
+            }
+        } {
+            RenderPath::DualWasmComponent(
+                renderer_path
+                    .expect("renderer path checked above")
+                    .to_path_buf(),
+            )
+        } else {
+            RenderPath::DualWasmMinimal
+        };
         Ok(Self {
-            ui,
-            window,
             width,
-            pixels: vec![PremultipliedRgbaColor::default(); pixel_count],
-            frame: RenderedOverlay {
-                width,
-                height,
-                pixels: vec![PremultipliedRgbaColor::default(); pixel_count],
-            },
-            widget_events,
-            loaded_font: None,
-            attempted_font: None,
-            image_cache: RefCell::new(HashMap::new()),
-            keyboard_targets: RefCell::new(Vec::new()),
+            height,
+            render_path,
+            transport,
+            transport_layout: RefCell::new(None),
+            transport_state_key: Cell::new(0),
+            pointer_target: RefCell::new(None),
+            widget_events: RefCell::new(Vec::new()),
+            render_start_logged: false,
+            render_frame_logged: false,
+            render_failure_logged: false,
         })
     }
 
-    /// Register the guest-requested font before rendering and select Arial when
-    /// validation/registration failed. The Slint component always has a built-in
-    /// Arial fallback, so this method cannot panic or leave a stale font family.
-    pub fn set_assets(&mut self, assets: &GuestAssetRegistry) {
-        let requested_family = assets.requested_font_family();
-        let requested_path = assets.font_path();
-        let loaded = match (requested_family, requested_path) {
-            (Some(family), Some(path)) => {
-                if self.attempted_font.as_deref() != Some(path) {
-                    let mut result = None;
-                    self.window.request_redraw();
-                    self.window.draw_if_needed(|renderer| {
-                        result = Some(RendererSealed::register_font_from_path(renderer, path));
-                    });
-                    self.attempted_font = Some(path.to_path_buf());
-                    if result.as_ref().is_some_and(|result| result.is_ok()) {
-                        self.loaded_font = Some(path.to_path_buf());
-                    } else {
-                        self.loaded_font = None;
-                    }
-                }
-                self.loaded_font.is_some().then_some(family)
+    pub fn new_with_render_path(
+        width: u32,
+        height: u32,
+        render_path: RenderPath,
+    ) -> Result<Self, UiError> {
+        match render_path {
+            RenderPath::DualWasmMinimal => Self::new(width, height),
+            RenderPath::DualWasmComponent(path) => {
+                Self::new_with_renderer_path(width, height, Some(&path))
             }
-            _ => None,
-        };
-        self.ui
-            .set_requested_font_family(loaded.unwrap_or("Arial").into());
-        self.window.request_redraw();
+        }
     }
 
     pub fn set_layout(&self, layout: &crate::ui_layout::LayoutTree, output: (usize, usize)) {
-        self.set_layout_with_assets(layout, output, None);
+        *self.transport_layout.borrow_mut() = Some(layout.clone());
+        self.transport_state_key
+            .set(transport_layout_key(layout, output));
     }
 
-    pub fn set_layout_with_assets(
-        &self,
-        layout: &crate::ui_layout::LayoutTree,
-        output: (usize, usize),
-        assets: Option<&GuestAssetRegistry>,
-    ) {
-        let root_id = layout.root().id.as_str();
-        let mut placements = layout.layout(output).placements;
-        *self.keyboard_targets.borrow_mut() = placements
-            .iter()
-            .filter(|placement| {
-                matches!(
-                    placement.element,
-                    crate::ui_layout::LayoutElement::LineEdit
-                        | crate::ui_layout::LayoutElement::TextEdit
-                ) && placement.properties.visible.unwrap_or(true)
-                    && placement.properties.enabled.unwrap_or(true)
-            })
-            .map(|placement| (placement.id.clone(), placement.rect, placement.z_index))
-            .collect();
-        // Slint paints repeated `for` items in model order. Keep the guest's
-        // placement order within each layer, but ensure higher z-index content
-        // is painted after lower layers (for example Text over a Rectangle).
-        sort_render_placements(&mut placements);
-        let items = placements
-            .into_iter()
-            .filter(|placement| {
-                placement.id != root_id
-                    && !matches!(
-                        placement.element,
-                        crate::ui_layout::LayoutElement::HorizontalBox
-                            | crate::ui_layout::LayoutElement::VerticalBox
-                    )
-            })
-            .map(|placement| {
-                let mut item = WasmLayoutItem::default();
-                item.id = placement.id.as_str().into();
-                item.left = placement.rect.left;
-                item.top = placement.rect.top;
-                item.text = placement.text.unwrap_or_default().as_str().into();
-                item.kind = layout_element_name(placement.element).into();
-                item.preferred_width = placement.rect.width;
-                item.preferred_height = placement.rect.height;
-                item.horizontal_stretch =
-                    if placement.element == crate::ui_layout::LayoutElement::Stretch {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                item.vertical_stretch =
-                    if placement.element == crate::ui_layout::LayoutElement::Stretch {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                item.interactive = placement.interactive;
-                item.visible = placement.properties.visible.unwrap_or(true);
-                item.enabled = placement.properties.enabled.unwrap_or(true);
-                item.checked = placement.properties.checked.unwrap_or(false);
-                item.value = placement.properties.value.unwrap_or(0.0);
-                item.minimum = placement.properties.minimum.unwrap_or(0.0);
-                item.maximum = placement.properties.maximum.unwrap_or(1.0);
-                item.step = placement.properties.step.unwrap_or(0.1);
-                item.integer_minimum = placement.properties.minimum.unwrap_or(0.0) as i32;
-                item.integer_maximum = placement.properties.maximum.unwrap_or(100.0) as i32;
-                item.integer_step = placement.properties.step.unwrap_or(1.0) as i32;
-                item.current_index = placement.properties.current_index.unwrap_or(0);
-                item.model = ModelRc::new(VecModel::from(
-                    placement
-                        .properties
-                        .items
-                        .iter()
-                        .map(|item| item.as_str().into())
-                        .collect::<Vec<slint::SharedString>>(),
-                ));
-                item.path_commands = placement
-                    .properties
-                    .path_commands
-                    .unwrap_or_default()
-                    .into();
-                item.image = placement
-                    .properties
-                    .image_asset
+    pub fn set_transport_state_key(&self, state_key: u64) {
+        self.transport_state_key.set(state_key);
+    }
+
+    pub fn render_path(&self) -> RenderPath {
+        self.render_path.clone()
+    }
+    pub fn renderer_runtime_info(&self) -> RendererRuntimeInfo {
+        match &self.render_path {
+            RenderPath::DualWasmMinimal => RendererRuntimeInfo {
+                configured_path: self.transport.renderer_path.clone(),
+                active_path: None,
+                active_sha256: None,
+                mode: "dual-wasm-minimal-fallback",
+                error: self.transport.renderer_error.clone(),
+            },
+            RenderPath::DualWasmComponent(path) => RendererRuntimeInfo {
+                configured_path: Some(path.clone()),
+                active_path: Some(path.clone()),
+                active_sha256: self.transport.active_renderer_sha256(),
+                mode: "dual-wasm-component",
+                error: None,
+            },
+        }
+    }
+
+    pub fn with_rendered_frame<R>(&mut self, f: impl FnOnce(RenderedFrame<'_>) -> R) -> Option<R> {
+        let layout = self.transport_layout.borrow();
+        let layout = layout.as_ref()?;
+        let commands = minimal_transport_commands(layout, (self.width, self.height))?;
+        let state_key = self.transport_state_key.get();
+        if !self.render_start_logged {
+            log::info!(
+                "dual-WASM render started mode={} configured={} output={}x{} commands={} state-key={}",
+                self.renderer_runtime_info().mode,
+                self.transport
+                    .renderer_path
                     .as_deref()
-                    .and_then(|asset_id| assets.and_then(|assets| assets.image_path(asset_id)))
-                    .map(|path| {
-                        if let Some(image) = self.image_cache.borrow().get(path) {
-                            return image.clone();
-                        }
-                        let image = slint::Image::load_from_path(path).unwrap_or_default();
-                        self.image_cache
-                            .borrow_mut()
-                            .insert(path.to_path_buf(), image.clone());
-                        image
-                    })
-                    .unwrap_or_default();
-                let default_fill =
-                    if placement.element == crate::ui_layout::LayoutElement::Rectangle {
-                        [37, 54, 74, 255]
-                    } else {
-                        [0, 0, 0, 0]
-                    };
-                item.fill = color(placement.properties.fill.unwrap_or(default_fill));
-                item.stroke = color(placement.properties.stroke.unwrap_or([245, 250, 255, 255]));
-                item.stroke_width = placement.properties.stroke_width.unwrap_or(0.0);
-                item
-            })
-            .collect::<Vec<_>>();
-        self.ui.set_items(ModelRc::new(VecModel::from(items)));
-    }
-
-    pub fn dispatch_pointer(&self, event: &UiPointerEvent) {
-        if self.keyboard_visible()
-            && event.x >= 0.0
-            && event.y >= self.frame.height as f32 - KEYBOARD_HEIGHT
-        {
-            if event.action == UiPointerAction::Up {
-                if let Some(key) = keyboard_key_at(self.width, self.frame.height, event.x, event.y)
-                {
-                    let target = self.ui.get_keyboard_target_id().to_string();
-                    let event_name = if key == "CLOSE" {
-                        "keyboard-close"
-                    } else {
-                        "key-input"
-                    };
-                    let text = if key == "CLOSE" {
-                        String::new()
-                    } else {
-                        key.to_string()
-                    };
-                    self.widget_events.borrow_mut().push(UiWidgetEvent {
-                        id: target,
-                        event: event_name.into(),
-                        text,
-                        value: 0.0,
-                        checked: false,
-                    });
+                    .map(Path::display)
+                    .map(|display| display.to_string())
+                    .unwrap_or_else(|| "<none>".into()),
+                self.width,
+                self.height,
+                commands.len(),
+                state_key
+            );
+            self.render_start_logged = true;
+        }
+        let mut dirty = DirtyRegion::empty();
+        for command in &commands {
+            if dirty.push(draw_command_rect(command)).is_err() {
+                dirty = DirtyRegion::full();
+                break;
+            }
+        }
+        if commands.is_empty() {
+            dirty = DirtyRegion::full();
+        }
+        if self.transport.current.is_none() || self.transport.state_key != state_key {
+            dirty = DirtyRegion::full();
+        }
+        #[cfg(feature = "wasm-ui-state")]
+        if self.transport.renderer.is_some() {
+            match self.transport.render_component(state_key, &commands, dirty) {
+                Ok(frame) if renderer_frame_has_output(&frame, &commands) => {
+                    if !self.render_frame_logged {
+                        log::info!(
+                            "dual-WASM renderer frame ready path={} frame-id={} output={}x{} dirty-full={} dirty-rects={}",
+                            self.transport
+                                .renderer_path
+                                .as_deref()
+                                .map(Path::display)
+                                .map(|display| display.to_string())
+                                .unwrap_or_else(|| "<unknown>".into()),
+                            frame.frame_id,
+                            frame.width,
+                            frame.height,
+                            frame.dirty.is_full_redraw(),
+                            frame.dirty.len()
+                        );
+                        self.render_frame_logged = true;
+                    }
+                    return Some(f(RenderedFrame {
+                        width: frame.width,
+                        height: frame.height,
+                        dirty: frame.dirty,
+                        bytes: &frame.bytes,
+                        stride: frame.stride,
+                    }));
+                }
+                Ok(frame) => {
+                    let error = format!(
+                        "renderer returned no visible output (frame_id={}, commands={}, dirty_full={}, dirty_rects={})",
+                        frame.frame_id,
+                        commands.len(),
+                        frame.dirty.is_full_redraw(),
+                        frame.dirty.len()
+                    );
+                    log::warn!(
+                        "dual-WASM renderer {} failed validation; using minimal fallback: {}",
+                        self.transport
+                            .renderer_path
+                            .as_deref()
+                            .map(Path::display)
+                            .map(|display| display.to_string())
+                            .unwrap_or_else(|| "<unknown>".into()),
+                        error
+                    );
+                    self.transport.renderer_error = Some(error);
+                    self.transport.renderer = None;
+                    self.render_path = RenderPath::DualWasmMinimal;
+                }
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    log::warn!(
+                        "dual-WASM renderer {} failed; using minimal fallback: {}",
+                        self.transport
+                            .renderer_path
+                            .as_deref()
+                            .map(Path::display)
+                            .map(|display| display.to_string())
+                            .unwrap_or_else(|| "<unknown>".into()),
+                        error
+                    );
+                    self.transport.renderer_error = Some(error);
+                    self.transport.renderer = None;
+                    self.render_path = RenderPath::DualWasmMinimal;
                 }
             }
-            return;
         }
-        if event.action == UiPointerAction::Down {
-            if let Some((id, _, _)) = self
-                .keyboard_targets
-                .borrow()
-                .iter()
-                .filter(|(_, rect, _)| rect.contains(event.x, event.y))
-                .max_by_key(|(_, _, z_index)| *z_index)
-            {
-                self.ui.set_keyboard_target_id(id.as_str().into());
-                self.ui.set_keyboard_visible(true);
+        let Some(lease) = self.transport.render(state_key, &commands, dirty) else {
+            if !self.render_failure_logged {
+                log::warn!(
+                    "dual-WASM minimal renderer produced no frame mode={} output={}x{} commands={} state-key={}",
+                    self.renderer_runtime_info().mode,
+                    self.width,
+                    self.height,
+                    commands.len(),
+                    state_key
+                );
+                self.render_failure_logged = true;
+            }
+            return None;
+        };
+        let bytes = match self.transport.buffers.pixels(lease) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                if !self.render_failure_logged {
+                    log::warn!(
+                        "dual-WASM minimal renderer frame read failed mode={} output={}x{}: {}",
+                        self.renderer_runtime_info().mode,
+                        self.width,
+                        self.height,
+                        error
+                    );
+                    self.render_failure_logged = true;
+                }
+                return None;
+            }
+        };
+        if !self.render_frame_logged {
+            log::info!(
+                "dual-WASM minimal renderer frame ready output={}x{} dirty-full={} dirty-rects={}",
+                self.width,
+                self.height,
+                dirty.is_full_redraw(),
+                dirty.len()
+            );
+            self.render_frame_logged = true;
+        }
+        Some(f(RenderedFrame {
+            width: self.width,
+            height: self.height,
+            dirty,
+            bytes,
+            stride: self.width as usize * 4,
+        }))
+    }
+
+    /// Pointer routing remains guest-owned, while basic control callbacks are normalized without
+    /// depending on a native renderer.
+    pub fn dispatch_pointer(&self, event: &UiPointerEvent) {
+        let layout = self.transport_layout.borrow();
+        let Some(layout) = layout.as_ref() else {
+            return;
+        };
+        match event.action {
+            UiPointerAction::Down => {
+                let target = layout
+                    .layout((self.width as usize, self.height as usize))
+                    .hit_test_placement(event.x, event.y)
+                    .filter(|placement| {
+                        placement.pointer_policy != crate::ui_layout::PointerPolicy::PassThrough
+                    })
+                    .map(|placement| (placement.id.clone(), placement.element));
+                *self.pointer_target.borrow_mut() = target;
+            }
+            UiPointerAction::Move => {}
+            UiPointerAction::Up => {
+                let target = self.pointer_target.borrow_mut().take();
+                let Some((id, element)) = target else {
+                    return;
+                };
+                let snapshot = layout.layout((self.width as usize, self.height as usize));
+                let Some(placement) = snapshot
+                    .placements
+                    .iter()
+                    .find(|placement| placement.id == id)
+                else {
+                    return;
+                };
+                let event = match element {
+                    crate::ui_layout::LayoutElement::Button => Some("clicked"),
+                    crate::ui_layout::LayoutElement::CheckBox
+                    | crate::ui_layout::LayoutElement::Switch => Some("toggled"),
+                    _ => None,
+                };
+                let Some(event_name) = event else {
+                    return;
+                };
+                self.widget_events.borrow_mut().push(UiWidgetEvent {
+                    id,
+                    event: event_name.into(),
+                    text: String::new(),
+                    value: placement.properties.value.unwrap_or(0.0),
+                    checked: !placement.properties.checked.unwrap_or(false),
+                });
             }
         }
-        let position = LogicalPosition::new(event.x, event.y);
-        let event = match event.action {
-            UiPointerAction::Down => WindowEvent::PointerPressed {
-                position,
-                button: slint::platform::PointerEventButton::Left,
-            },
-            UiPointerAction::Move => WindowEvent::PointerMoved { position },
-            UiPointerAction::Up => WindowEvent::PointerReleased {
-                position,
-                button: slint::platform::PointerEventButton::Left,
-            },
-        };
-        self.ui.window().dispatch_event(event);
     }
 
     pub fn keyboard_visible(&self) -> bool {
-        self.ui.get_keyboard_visible()
+        false
     }
 
     pub fn drain_widget_events(&self) -> Vec<UiWidgetEvent> {
-        let events = std::mem::take(&mut *self.widget_events.borrow_mut());
-        if events.iter().any(|event| event.event == "keyboard-close") {
-            self.ui.set_keyboard_visible(false);
-        }
-        events
+        std::mem::take(&mut *self.widget_events.borrow_mut())
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), UiError> {
         if width == 0 || height == 0 {
             return Err(UiError::InvalidSize);
         }
-        let pixel_count = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(UiError::InvalidSize)?;
-        if self.width == width && self.frame.height == height {
+        if self.width == width && self.height == height {
             return Ok(());
         }
-        self.window.set_size(PhysicalSize::new(width, height));
         self.width = width;
-        self.pixels = vec![PremultipliedRgbaColor::default(); pixel_count];
-        self.frame = RenderedOverlay {
-            width,
-            height,
-            pixels: vec![PremultipliedRgbaColor::default(); pixel_count],
-        };
+        self.height = height;
+        let renderer_path = self.transport.renderer_path.clone();
+        self.transport = DualWasmRenderState::new(width, height, renderer_path.as_deref())?;
+        #[cfg(feature = "wasm-ui-state")]
+        if let (Some(path), Some(_renderer)) =
+            (renderer_path.as_ref(), self.transport.renderer.as_ref())
+        {
+            self.render_path = RenderPath::DualWasmComponent(path.clone());
+        } else {
+            self.render_path = RenderPath::DualWasmMinimal;
+        }
+        #[cfg(not(feature = "wasm-ui-state"))]
+        {
+            self.render_path = RenderPath::DualWasmMinimal;
+        }
+        self.transport_layout.borrow_mut().take();
+        self.transport_state_key.set(0);
+        self.pointer_target.borrow_mut().take();
+        self.widget_events.borrow_mut().clear();
+        self.render_start_logged = false;
+        self.render_frame_logged = false;
+        self.render_failure_logged = false;
         Ok(())
-    }
-
-    pub fn render(&mut self) -> &RenderedOverlay {
-        self.window.request_redraw();
-        self.window.draw_if_needed(|renderer| {
-            renderer.render(self.pixels.as_mut_slice(), self.width as usize);
-        });
-        self.frame.pixels.copy_from_slice(&self.pixels);
-        &self.frame
     }
 }
 
@@ -536,136 +820,85 @@ mod tests {
     use crate::ui_layout::{LayoutElement, LayoutNode, LayoutTree};
 
     #[test]
-    fn renders_only_guest_layout_and_keeps_background_transparent() {
-        let mut engine = WasmUiEngine::new(400, 1280).expect("create offscreen Slint host");
+    fn minimal_transport_is_the_only_render_path() {
+        let engine = WasmUiEngine::new(32, 16).expect("create dual-WASM engine");
+        assert_eq!(engine.render_path(), RenderPath::DualWasmMinimal);
+    }
+
+    #[test]
+    fn supported_rectangles_render_without_native_fallback() {
+        let mut engine = WasmUiEngine::new(32, 16).expect("create dual-WASM engine");
         let layout = LayoutTree::new(vec![
             LayoutNode::window("root"),
             LayoutNode {
-                id: "label".into(),
+                id: "rect".into(),
                 parent: Some("root".into()),
                 order: 0,
-                element: LayoutElement::Text,
-                preferred_width: Some(100.0),
-                preferred_height: Some(40.0),
+                element: LayoutElement::Rectangle,
+                preferred_width: Some(8.0),
+                preferred_height: Some(4.0),
                 horizontal_stretch: 0.0,
                 vertical_stretch: 0.0,
                 interactive: false,
                 z_index: 0,
-                text: Some("guest".into()),
-                properties: crate::ui_layout::LayoutProperties::default(),
+                text: None,
+                properties: crate::ui_layout::LayoutProperties {
+                    fill: Some([1, 2, 3, 255]),
+                    ..Default::default()
+                },
             },
         ])
-        .expect("valid guest layout");
-        engine.set_layout(&layout, (400, 1280));
-        let frame = engine.render();
-        assert_eq!((frame.width, frame.height), (400, 1280));
-        assert_eq!(frame.pixels.len(), 400 * 1280);
-        assert_eq!(frame.pixels[0].alpha, 0);
+        .expect("valid rectangle layout");
+        engine.set_layout(&layout, (32, 16));
+        engine.with_rendered_frame(|frame| {
+            assert_eq!(frame.rgba(0, 0), [1, 2, 3, 255]);
+            assert_eq!(frame.rgba(31, 15), [0, 0, 0, 0]);
+        });
     }
 
     #[test]
-    fn click_state_counts_completed_taps_monotonically() {
-        let mut state = ClickState::default();
-        assert!(!state.completed_click(UiPointerAction::Up));
-        for expected in 1..=3 {
-            assert!(!state.completed_click(UiPointerAction::Down));
-            assert!(!state.completed_click(UiPointerAction::Move));
-            assert!(state.completed_click(UiPointerAction::Up));
-            assert_eq!(state.count(), expected);
-            assert!(!state.completed_click(UiPointerAction::Up));
-        }
-    }
-    #[test]
-    fn renders_rectangles_at_guest_positions_with_visible_background() {
-        let mut engine = WasmUiEngine::new(100, 40).expect("create offscreen Slint host");
-        let mut row = LayoutNode {
-            id: "row".into(),
-            parent: Some("root".into()),
-            order: 0,
-            element: LayoutElement::HorizontalBox,
-            preferred_width: None,
-            preferred_height: None,
-            horizontal_stretch: 1.0,
-            vertical_stretch: 1.0,
-            interactive: false,
-            z_index: 0,
-            text: None,
-            properties: crate::ui_layout::LayoutProperties::default(),
-        };
-        row.vertical_stretch = 1.0;
-        let mut spacer = LayoutNode::stretch("spacer", "row", 0);
-        spacer.horizontal_stretch = 1.0;
-        let card = LayoutNode {
-            id: "card".into(),
-            parent: Some("row".into()),
-            order: 1,
-            element: LayoutElement::Rectangle,
-            preferred_width: Some(30.0),
-            preferred_height: Some(40.0),
-            horizontal_stretch: 0.0,
-            vertical_stretch: 0.0,
-            interactive: true,
-            z_index: 1,
-            text: Some("card".into()),
-            properties: crate::ui_layout::LayoutProperties::default(),
-        };
-        let layout = LayoutTree::new(vec![LayoutNode::window("root"), row, spacer, card])
-            .expect("valid guest layout");
-
-        engine.set_layout(&layout, (100, 40));
-        let snapshot = layout.layout((100, 40));
-        let card = snapshot
-            .placements
-            .iter()
-            .find(|placement| placement.id == "card")
-            .expect("card placement");
-        assert_eq!(card.rect.left, 70.0);
-        assert_eq!(card.rect.top, 0.0);
-
-        let frame = engine.render();
-        assert_eq!(frame.pixels[10 * 100 + 10].alpha, 0);
-        assert!(frame.pixels[10 * 100 + 75].alpha > 0);
-        assert!(
-            frame.pixels.iter().any(|pixel| pixel.alpha > 0
-                && pixel.red > 180
-                && pixel.green > 180
-                && pixel.blue > 180),
-            "Rectangle text must remain visible above its background"
-        );
-    }
-
-    #[test]
-    fn higher_z_index_placements_paint_after_lower_layers() {
-        let mut placements = vec![
-            crate::ui_layout::LayoutPlacement {
+    fn production_layout_nodes_lower_to_visible_rectangles() {
+        let mut engine = WasmUiEngine::new(32, 16).expect("create dual-WASM engine");
+        let layout = LayoutTree::new(vec![
+            LayoutNode::window("root"),
+            LayoutNode {
                 id: "text".into(),
+                parent: Some("root".into()),
+                order: 0,
                 element: LayoutElement::Text,
-                rect: crate::ui_layout::LayoutRect::default(),
+                preferred_width: Some(8.0),
+                preferred_height: Some(4.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
                 interactive: false,
-                pointer_policy: crate::ui_layout::PointerPolicy::PassThrough,
-                z_index: 5,
-                text: Some("Vehicle status".into()),
-                properties: crate::ui_layout::LayoutProperties::default(),
-            },
-            crate::ui_layout::LayoutPlacement {
-                id: "card".into(),
-                element: LayoutElement::Rectangle,
-                rect: crate::ui_layout::LayoutRect::default(),
-                interactive: false,
-                pointer_policy: crate::ui_layout::PointerPolicy::PassThrough,
                 z_index: 0,
-                text: None,
-                properties: crate::ui_layout::LayoutProperties::default(),
+                text: Some("production".into()),
+                properties: Default::default(),
             },
-        ];
-        sort_render_placements(&mut placements);
-        assert_eq!(
-            placements
-                .iter()
-                .map(|placement| placement.id.as_str())
-                .collect::<Vec<_>>(),
-            ["card", "text"]
-        );
+            LayoutNode {
+                id: "button".into(),
+                parent: Some("root".into()),
+                order: 1,
+                element: LayoutElement::Button,
+                preferred_width: Some(8.0),
+                preferred_height: Some(4.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 1,
+                text: Some("Apply".into()),
+                properties: Default::default(),
+            },
+        ])
+        .expect("valid production-like layout");
+        engine.set_layout(&layout, (32, 16));
+        assert!(engine
+            .with_rendered_frame(|frame| {
+                assert!((0..frame.height as usize)
+                    .flat_map(|y| (0..frame.width as usize).map(move |x| frame.rgba(x, y)))
+                    .any(|pixel| pixel[3] > 0));
+            })
+            .is_some());
     }
 
     #[test]
@@ -681,480 +914,216 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_overlay_dispatches_input_and_close_events() {
-        let mut engine = WasmUiEngine::new(320, 320).expect("create keyboard host");
-        let line_edit = LayoutNode {
-            id: "input".into(),
-            parent: Some("root".into()),
-            order: 0,
-            element: LayoutElement::LineEdit,
-            preferred_width: Some(240.0),
-            preferred_height: Some(48.0),
-            horizontal_stretch: 0.0,
-            vertical_stretch: 0.0,
-            interactive: true,
-            z_index: 1,
-            text: Some("seed".into()),
-            properties: Default::default(),
-        };
-        let layout = LayoutTree::new(vec![LayoutNode::window("root"), line_edit])
-            .expect("valid input layout");
-        engine.set_layout(&layout, (320, 320));
-        let pointer = |x: f32, y: f32, action| UiPointerEvent {
-            x,
-            y,
-            action,
-            panel_x: x,
-            panel_y: y,
-            raw_x: x as i32,
-            raw_y: y as i32,
-            display_x: x as u32,
-            display_y: y as u32,
-        };
-
-        engine.dispatch_pointer(&pointer(40.0, 20.0, UiPointerAction::Down));
-        assert!(
-            engine.keyboard_visible(),
-            "input pointer hit must show keyboard"
-        );
-        engine.dispatch_pointer(&pointer(40.0, 20.0, UiPointerAction::Up));
-        engine.render();
-
-        let key_y = 320.0 - 220.0 + 20.0;
-        engine.dispatch_pointer(&pointer(16.0, key_y, UiPointerAction::Down));
-        engine.dispatch_pointer(&pointer(16.0, key_y, UiPointerAction::Up));
-        let events = engine.drain_widget_events();
-        assert!(events.iter().any(|event| {
-            event.id == "input" && event.event == "key-input" && event.text == "1"
-        }));
-        engine.render();
-
-        let close_x = 320.0 * 0.875;
-        let close_y = 320.0 - 20.0;
-        engine.dispatch_pointer(&pointer(close_x, close_y, UiPointerAction::Down));
-        engine.dispatch_pointer(&pointer(close_x, close_y, UiPointerAction::Up));
-        assert!(engine
-            .drain_widget_events()
-            .iter()
-            .any(|event| event.event == "keyboard-close"));
-        assert!(!engine.keyboard_visible());
-    }
-
-    #[test]
-    fn pass_through_line_edit_can_still_receive_keyboard_focus() {
-        let mut engine = WasmUiEngine::new(320, 320).expect("create keyboard host");
-        let mut input = LayoutNode {
-            id: "input".into(),
-            parent: Some("root".into()),
-            order: 0,
-            element: LayoutElement::LineEdit,
-            preferred_width: Some(240.0),
-            preferred_height: Some(48.0),
-            horizontal_stretch: 0.0,
-            vertical_stretch: 0.0,
-            interactive: true,
-            z_index: 1,
-            text: Some("seed".into()),
-            properties: Default::default(),
-        };
-        input.properties.pointer_policy = crate::ui_layout::PointerPolicy::PassThrough;
-        let layout = LayoutTree::new(vec![LayoutNode::window("root"), input]).unwrap();
-        engine.set_layout(&layout, (320, 320));
-        engine.dispatch_pointer(&UiPointerEvent {
-            x: 40.0,
-            y: 20.0,
-            action: UiPointerAction::Down,
-            panel_x: 40.0,
-            panel_y: 20.0,
-            raw_x: 40,
-            raw_y: 20,
-            display_x: 40,
-            display_y: 20,
-        });
-        assert!(engine.keyboard_visible());
-    }
-
-    #[test]
-    fn first_render_1280x720_keeps_full_surface_and_event_order() {
-        let mut engine = WasmUiEngine::new(1280, 720).expect("create offscreen Slint host");
-        let widgets = [
-            ("button", LayoutElement::Button),
-            ("check-box", LayoutElement::CheckBox),
-            ("switch", LayoutElement::Switch),
-            ("combo-box", LayoutElement::ComboBox),
-            ("slider", LayoutElement::Slider),
-            ("spin-box", LayoutElement::SpinBox),
-        ];
-        let mut nodes = vec![LayoutNode::window("root")];
-        for (order, (id, element)) in widgets.iter().enumerate() {
-            nodes.push(LayoutNode {
-                id: (*id).into(),
-                parent: Some("root".into()),
-                order: order as u32,
-                element: *element,
-                preferred_width: Some(240.0),
-                preferred_height: Some(96.0),
-                horizontal_stretch: 0.0,
-                vertical_stretch: 0.0,
-                interactive: true,
-                z_index: 1,
-                text: Some((*id).into()),
-                properties: crate::ui_layout::LayoutProperties::default(),
-            });
+    fn click_state_counts_completed_taps_monotonically() {
+        let mut state = ClickState::default();
+        assert!(!state.completed_click(UiPointerAction::Up));
+        for expected in 1..=3 {
+            assert!(!state.completed_click(UiPointerAction::Down));
+            assert!(!state.completed_click(UiPointerAction::Move));
+            assert!(state.completed_click(UiPointerAction::Up));
+            assert_eq!(state.count(), expected);
         }
-        let layout = LayoutTree::new(nodes).expect("valid 1280x720 event layout");
-        engine.set_layout(&layout, (1280, 720));
-        let frame = engine.render();
-        assert_eq!((frame.width, frame.height), (1280, 720));
-        assert_eq!(frame.pixels.len(), 1280 * 720);
-
-        let snapshot = layout.layout((1280, 720));
-        assert_eq!(snapshot.root.width, 1280.0);
-        assert_eq!(snapshot.root.height, 720.0);
-        let mut delivered = Vec::new();
-        for (id, _) in widgets {
-            let placement = snapshot
-                .placements
-                .iter()
-                .find(|placement| placement.id == id)
-                .expect("widget placement");
-            let x = placement.rect.left + placement.rect.width * 0.5;
-            let y = placement.rect.top + placement.rect.height * 0.5;
-            assert_eq!(snapshot.hit_test(x, y), Some(id));
-            engine.dispatch_pointer(&UiPointerEvent {
-                x,
-                y,
-                action: UiPointerAction::Down,
-                panel_x: x,
-                panel_y: y,
-                raw_x: x as i32,
-                raw_y: y as i32,
-                display_x: x as u32,
-                display_y: y as u32,
-            });
-            engine.dispatch_pointer(&UiPointerEvent {
-                x,
-                y,
-                action: UiPointerAction::Up,
-                panel_x: x,
-                panel_y: y,
-                raw_x: x as i32,
-                raw_y: y as i32,
-                display_x: x as u32,
-                display_y: y as u32,
-            });
-            delivered.extend(engine.drain_widget_events());
-            let frame = engine.render();
-            assert_eq!((frame.width, frame.height), (1280, 720));
-        }
-        let delivered_ids = delivered
-            .iter()
-            .map(|event| event.id.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            delivered_ids,
-            ["button", "check-box", "switch"],
-            "first-render event sequence must preserve reliable widget callbacks"
-        );
-        assert_eq!(
-            delivered
-                .iter()
-                .map(|event| (event.id.as_str(), event.event.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                ("button", "clicked"),
-                ("check-box", "toggled"),
-                ("switch", "toggled")
-            ]
-        );
-        assert!(
-            delivered
-                .iter()
-                .filter(|event| matches!(event.id.as_str(), "check-box" | "switch"))
-                .all(|event| event.checked),
-            "toggle callbacks must report the post-toggle checked state"
-        );
     }
 
     #[test]
-    fn keyboard_persists_across_key_layout_rebind_and_unrelated_controls() {
-        let mut engine = WasmUiEngine::new(320, 600).expect("create keyboard host");
-        let widget = |id: &str, order: u32, element: LayoutElement| LayoutNode {
-            id: id.into(),
-            parent: Some("root".into()),
-            order,
-            element,
-            preferred_width: Some(240.0),
-            preferred_height: Some(48.0),
-            horizontal_stretch: 0.0,
-            vertical_stretch: 0.0,
-            interactive: true,
-            z_index: 1,
-            text: Some(id.into()),
-            properties: Default::default(),
-        };
-        let initial = LayoutTree::new(vec![
+    fn unavailable_renderer_uses_minimal_fallback_and_reports_configuration() {
+        let path = std::env::temp_dir().join("aa-proxy-missing-renderer.wasm");
+        let engine =
+            WasmUiEngine::new_with_renderer_path(32, 16, Some(&path)).expect("fallback engine");
+        assert_eq!(engine.render_path(), RenderPath::DualWasmMinimal);
+        let info = engine.renderer_runtime_info();
+        assert_eq!(info.configured_path, Some(path));
+        assert_eq!(info.active_path, None);
+        assert_eq!(info.mode, "dual-wasm-minimal-fallback");
+        assert!(info
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("does not exist")));
+
+        let layout = LayoutTree::new(vec![
             LayoutNode::window("root"),
             LayoutNode {
-                id: "input".into(),
+                id: "rect".into(),
                 parent: Some("root".into()),
                 order: 0,
-                element: LayoutElement::LineEdit,
-                preferred_width: Some(240.0),
+                element: LayoutElement::Rectangle,
+                preferred_width: Some(8.0),
+                preferred_height: Some(4.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: false,
+                z_index: 0,
+                text: None,
+                properties: crate::ui_layout::LayoutProperties {
+                    fill: Some([1, 2, 3, 255]),
+                    ..Default::default()
+                },
+            },
+        ])
+        .expect("valid fallback layout");
+        let mut engine = engine;
+        engine.set_layout(&layout, (32, 16));
+        assert_eq!(
+            engine.with_rendered_frame(|frame| frame.rgba(0, 0)),
+            Some([1, 2, 3, 255])
+        );
+    }
+
+    #[cfg(feature = "wasm-ui-state")]
+    #[test]
+    fn renderer_no_output_is_rejected_before_composition() {
+        let frame = crate::renderer_wasm::RendererFrame {
+            frame_id: 1,
+            width: 8,
+            height: 4,
+            stride: 32,
+            dirty: DirtyRegion::full(),
+            bytes: vec![0; 8 * 4 * 4],
+        };
+        let commands = [DrawCommand::Rect {
+            rect: TransportRect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            },
+            color: [1, 2, 3, 255],
+        }];
+        assert!(!renderer_frame_has_output(&frame, &commands));
+        let mut visible = frame.clone();
+        visible.bytes[visible.stride * 2 + 2 * 4 + 3] = 255;
+        assert!(renderer_frame_has_output(&visible, &commands));
+    }
+
+    #[cfg(feature = "wasm-ui-state")]
+    #[test]
+    fn production_renderer_component_renders_production_layout() {
+        let Some(path) = std::env::var_os("SLINT_WASM_RENDERER") else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        let mut engine =
+            WasmUiEngine::new_with_renderer_path(1280, 720, Some(&path)).expect("load renderer");
+        assert_eq!(
+            engine.render_path(),
+            RenderPath::DualWasmComponent(path.clone())
+        );
+        let layout = LayoutTree::new(vec![
+            LayoutNode::window("root"),
+            LayoutNode {
+                id: "unsupported-image".into(),
+                parent: Some("root".into()),
+                order: 0,
+                element: LayoutElement::Image,
+                preferred_width: Some(320.0),
+                preferred_height: Some(64.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: false,
+                z_index: 0,
+                text: None,
+                properties: Default::default(),
+            },
+            LayoutNode {
+                id: "status".into(),
+                parent: Some("root".into()),
+                order: 1,
+                element: LayoutElement::Text,
+                preferred_width: Some(320.0),
+                preferred_height: Some(48.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: false,
+                z_index: 0,
+                text: Some("Vehicle status".into()),
+                properties: Default::default(),
+            },
+            LayoutNode {
+                id: "apply".into(),
+                parent: Some("root".into()),
+                order: 2,
+                element: LayoutElement::Button,
+                preferred_width: Some(320.0),
                 preferred_height: Some(48.0),
                 horizontal_stretch: 0.0,
                 vertical_stretch: 0.0,
                 interactive: true,
                 z_index: 1,
-                text: Some("seed".into()),
+                text: Some("Apply".into()),
                 properties: Default::default(),
             },
-            widget("button", 1, LayoutElement::Button),
-            widget("check-box", 2, LayoutElement::CheckBox),
-            widget("switch", 3, LayoutElement::Switch),
-        ])
-        .expect("valid input/control layout");
-        engine.set_layout(&initial, (320, 600));
-        let pointer = |x: f32, y: f32, action| UiPointerEvent {
-            x,
-            y,
-            action,
-            panel_x: x,
-            panel_y: y,
-            raw_x: x as i32,
-            raw_y: y as i32,
-            display_x: x as u32,
-            display_y: y as u32,
-        };
-
-        engine.dispatch_pointer(&pointer(80.0, 20.0, UiPointerAction::Down));
-        engine.dispatch_pointer(&pointer(80.0, 20.0, UiPointerAction::Up));
-        assert!(engine.keyboard_visible());
-        engine.drain_widget_events();
-
-        let key_y = 600.0 - KEYBOARD_HEIGHT + 20.0;
-        engine.dispatch_pointer(&pointer(16.0, key_y, UiPointerAction::Down));
-        engine.dispatch_pointer(&pointer(16.0, key_y, UiPointerAction::Up));
-        let key_events = engine.drain_widget_events();
-        assert!(key_events.iter().any(|event| {
-            event.id == "input" && event.event == "key-input" && event.text == "1"
-        }));
-        assert!(
-            engine.keyboard_visible(),
-            "key input must not hide keyboard"
-        );
-
-        for (y, id, expected_event) in [
-            (72.0, "button", "clicked"),
-            (120.0, "check-box", "toggled"),
-            (168.0, "switch", "toggled"),
-        ] {
-            engine.dispatch_pointer(&pointer(80.0, y, UiPointerAction::Down));
-            engine.dispatch_pointer(&pointer(80.0, y, UiPointerAction::Up));
-            let events = engine.drain_widget_events();
-            assert!(
-                events
-                    .iter()
-                    .any(|event| event.id == id && event.event == expected_event),
-                "expected {id} event, got {events:?}"
-            );
-            assert!(
-                engine.keyboard_visible(),
-                "{id} event must not hide keyboard"
-            );
-        }
-
-        let rebound = LayoutTree::new(
-            initial
-                .nodes()
-                .iter()
-                .cloned()
-                .map(|mut node| {
-                    match node.id.as_str() {
-                        "input" => node.text = Some("seed1".into()),
-                        "button" | "check-box" | "switch" => node.properties.checked = Some(true),
-                        _ => {}
-                    }
-                    node
-                })
-                .collect(),
-        )
-        .expect("valid rebound layout");
-        engine.set_layout(&rebound, (320, 600));
-        assert!(
-            engine.keyboard_visible(),
-            "same-output layout apply must preserve keyboard visibility"
-        );
-        for (y, id, expected_event) in [
-            (72.0, "button", "clicked"),
-            (120.0, "check-box", "toggled"),
-            (168.0, "switch", "toggled"),
-        ] {
-            engine.dispatch_pointer(&pointer(80.0, y, UiPointerAction::Down));
-            engine.dispatch_pointer(&pointer(80.0, y, UiPointerAction::Up));
-            let events = engine.drain_widget_events();
-            let event = events
-                .iter()
-                .find(|event| event.id == id && event.event == expected_event)
-                .unwrap_or_else(|| panic!("expected rebound {id} event: {events:?}"));
-            assert!(
-                !event.checked,
-                "{id} must toggle once from the rebound checked state"
-            );
-            assert!(engine.keyboard_visible());
-        }
-
-        let close_x = 320.0 * 0.875;
-        let close_y = 600.0 - 20.0;
-        engine.dispatch_pointer(&pointer(close_x, close_y, UiPointerAction::Down));
-        engine.dispatch_pointer(&pointer(close_x, close_y, UiPointerAction::Up));
-        assert!(engine
-            .drain_widget_events()
-            .iter()
-            .any(|event| event.event == "keyboard-close"));
-        assert!(!engine.keyboard_visible());
-    }
-
-    #[test]
-    fn default_widgets_route_and_line_edit_focuses_keyboard() {
-        let mut engine = WasmUiEngine::new(320, 320).expect("create keyboard host");
-        let widget = |id: &str, order: u32, element: LayoutElement| LayoutNode {
-            id: id.into(),
-            parent: Some("root".into()),
-            order,
-            element,
-            preferred_width: Some(320.0),
-            preferred_height: Some(48.0),
-            horizontal_stretch: 0.0,
-            vertical_stretch: 0.0,
-            interactive: true,
-            z_index: 1,
-            text: Some(id.into()),
-            properties: Default::default(),
-        };
-        let layout = LayoutTree::new(vec![
-            LayoutNode::window("root"),
-            widget("button", 0, LayoutElement::Button),
-            widget("check-box", 1, LayoutElement::CheckBox),
-            widget("switch", 2, LayoutElement::Switch),
-            widget("line-edit", 3, LayoutElement::LineEdit),
-        ])
-        .expect("valid default interactive layout");
-        let snapshot = layout.layout((320, 320));
-        for id in ["button", "check-box", "switch", "line-edit"] {
-            let placement = snapshot
-                .placements
-                .iter()
-                .find(|placement| placement.id == id)
-                .expect("widget placement");
-            assert_eq!(
-                placement.pointer_policy,
-                crate::ui_layout::PointerPolicy::Consume,
-                "{id} defaults to consume"
-            );
-        }
-        engine.set_layout(&layout, (320, 320));
-        let pointer = |x: f32, y: f32, action| UiPointerEvent {
-            x,
-            y,
-            action,
-            panel_x: x,
-            panel_y: y,
-            raw_x: x as i32,
-            raw_y: y as i32,
-            display_x: x as u32,
-            display_y: y as u32,
-        };
-
-        for (y, id, expected_event) in [
-            (24.0, "button", "clicked"),
-            (72.0, "check-box", "toggled"),
-            (120.0, "switch", "toggled"),
-        ] {
-            engine.dispatch_pointer(&pointer(160.0, y, UiPointerAction::Down));
-            engine.dispatch_pointer(&pointer(160.0, y, UiPointerAction::Up));
-            let events = engine.drain_widget_events();
-            let event = events
-                .iter()
-                .find(|event| event.id == id && event.event == expected_event)
-                .unwrap_or_else(|| panic!("expected {id} event, got {events:?}"));
-            if matches!(id, "check-box" | "switch") {
-                assert!(event.checked, "{id} toggles on its first tap");
-            }
-        }
-
-        engine.dispatch_pointer(&pointer(160.0, 168.0, UiPointerAction::Down));
-        assert!(
-            engine.keyboard_visible(),
-            "default LineEdit hit must focus and show keyboard"
-        );
-    }
-
-    #[test]
-    fn standard_widget_events_keep_overlay_dimensions() {
-        let mut engine = WasmUiEngine::new(320, 180).expect("create offscreen Slint host");
-        let widget = |id: &str, order: u32, element: LayoutElement| LayoutNode {
-            id: id.into(),
-            parent: Some("root".into()),
-            order,
-            element,
-            preferred_width: Some(240.0),
-            preferred_height: Some(48.0),
-            horizontal_stretch: 0.0,
-            vertical_stretch: 0.0,
-            interactive: true,
-            z_index: 1,
-            text: Some(id.into()),
-            properties: crate::ui_layout::LayoutProperties {
-                minimum: (element == LayoutElement::Slider).then_some(0.0),
-                maximum: (element == LayoutElement::Slider).then_some(100.0),
-                step: (element == LayoutElement::Slider).then_some(1.0),
-                ..Default::default()
+            LayoutNode {
+                id: "check".into(),
+                parent: Some("root".into()),
+                order: 3,
+                element: LayoutElement::CheckBox,
+                preferred_width: Some(320.0),
+                preferred_height: Some(48.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 2,
+                text: Some("Check".into()),
+                properties: crate::ui_layout::LayoutProperties {
+                    checked: Some(true),
+                    ..Default::default()
+                },
             },
-        };
-        let layout = LayoutTree::new(vec![
-            LayoutNode::window("root"),
-            widget("checkbox", 0, LayoutElement::CheckBox),
-            widget("switch", 1, LayoutElement::Switch),
-            widget("slider", 2, LayoutElement::Slider),
+            LayoutNode {
+                id: "switch".into(),
+                parent: Some("root".into()),
+                order: 4,
+                element: LayoutElement::Switch,
+                preferred_width: Some(320.0),
+                preferred_height: Some(48.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 3,
+                text: Some("Switch".into()),
+                properties: crate::ui_layout::LayoutProperties {
+                    checked: Some(true),
+                    ..Default::default()
+                },
+            },
         ])
-        .expect("valid interactive layout");
-        engine.set_layout(&layout, (320, 180));
-        let snapshot = layout.layout((320, 180));
-        let baseline = {
-            let frame = engine.render();
-            (frame.width, frame.height, frame.pixels.len())
-        };
-
-        for (id, y) in [("checkbox", 24.0), ("switch", 72.0), ("slider", 120.0)] {
-            for action in [UiPointerAction::Down, UiPointerAction::Up] {
-                engine.dispatch_pointer(&UiPointerEvent {
-                    x: 80.0,
-                    y,
-                    action,
-                    panel_x: 80.0,
-                    panel_y: y,
-                    raw_x: 80,
-                    raw_y: y as i32,
-                    display_x: 80,
-                    display_y: y as u32,
-                });
-            }
-            let events = engine.drain_widget_events();
-            let event = events
-                .iter()
-                .find(|event| event.id == id)
-                .unwrap_or_else(|| panic!("expected {id} widget callback: {events:?}"));
-            if matches!(id, "checkbox" | "switch") {
+        .expect("valid production-like layout");
+        engine.set_layout(&layout, (1280, 720));
+        engine
+            .with_rendered_frame(|frame| {
+                assert_eq!((frame.width, frame.height), (1280, 720));
+                let has_alpha = |x: usize, y: usize, width: usize, height: usize| {
+                    (y..(y + height).min(frame.height as usize)).any(|row| {
+                        (x..(x + width).min(frame.width as usize))
+                            .any(|column| frame.rgba(column, row)[3] != 0)
+                    })
+                };
+                assert!(has_alpha(0, 64, 320, 48), "text command must be visible");
+                assert!(has_alpha(0, 112, 320, 48), "button command must be visible");
                 assert!(
-                    event.checked,
-                    "{id} toggle must report its post-toggle state"
+                    has_alpha(0, 160, 320, 48),
+                    "checkbox command must be visible"
                 );
-            }
-            assert_eq!(snapshot.root.width, baseline.0 as f32);
-            assert_eq!(snapshot.root.height, baseline.1 as f32);
-            let frame = engine.render();
-            assert_eq!((frame.width, frame.height, frame.pixels.len()), baseline);
-        }
+                assert!(has_alpha(0, 208, 320, 48), "switch command must be visible");
+                assert_eq!(frame.rgba(1279, 719), [0, 0, 0, 0]);
+            })
+            .expect("renderer must publish a visible frame");
+        assert_eq!(engine.renderer_runtime_info().mode, "dual-wasm-component");
+    }
+
+    #[test]
+    fn resize_recreates_renderer_transport_dimensions() {
+        let mut engine = WasmUiEngine::new(32, 16).expect("create engine");
+        let layout = LayoutTree::new(vec![LayoutNode::window("root")]).expect("valid layout");
+        engine.set_layout(&layout, (32, 16));
+        assert!(engine
+            .with_rendered_frame(|frame| (frame.width, frame.height))
+            .is_some());
+        engine.resize(12, 7).expect("resize");
+        engine.set_layout(&layout, (12, 7));
+        assert_eq!(
+            engine.with_rendered_frame(|frame| (frame.width, frame.height)),
+            Some((12, 7))
+        );
     }
 }

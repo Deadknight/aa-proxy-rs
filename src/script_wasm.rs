@@ -22,7 +22,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{broadcast::Sender as BroadcastSender, mpsc, Mutex};
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
-use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 /// Default host-side WASM hooks root. The active value comes from AppConfig::wasm_hooks_dir.
 pub const WASM_HOOKS_DIR: &str = crate::config::DEFAULT_WASM_HOOKS_DIR;
@@ -272,8 +272,7 @@ impl ScriptState {
                 if let Err(err) = wasi_builder.preopened_dir(
                     &real_script_hooks_dir,
                     GUEST_WASM_HOOKS_DIR,
-                    DirPerms::READ | DirPerms::MUTATE,
-                    FilePerms::READ | FilePerms::WRITE,
+                    FsPerms::ReadWrite,
                 ) {
                     log::warn!(
                         "[wasm] failed to preopen real dir {} as guest dir {} for script {}: {}",
@@ -745,12 +744,14 @@ impl WasmScriptEngine {
 
             let bindings = PacketHook::instantiate_async(&mut store, &self.component, &self.linker)
                 .await
+                .map_err(anyhow::Error::from)
                 .context("guest component instantiation")?;
 
             store.set_epoch_deadline(limits.lifecycle_epoch_deadline);
             run_sync_wasm_call(|| {
                 bindings
                     .call_on_create(&mut store)
+                    .map_err(anyhow::Error::from)
                     .with_context(|| format!("[wasm] running on-create {}", self.path.display()))
             })?;
 
@@ -879,6 +880,7 @@ impl WasmScriptEngine {
         let mut sections = run_sync_wasm_call(|| {
             live.bindings
                 .call_custom_configs(&mut live.store)
+                .map_err(anyhow::Error::from)
                 .with_context(|| format!("[wasm] running custom-configs {}", self.path.display()))
         })?;
 
@@ -1019,6 +1021,7 @@ impl WasmScriptEngine {
         run_sync_wasm_call(|| {
             live.bindings
                 .call_on_config_changed(&mut live.store, &name, &value)
+                .map_err(anyhow::Error::from)
                 .with_context(|| {
                     format!("[wasm] running on-config-changed {}", self.path.display())
                 })
@@ -1171,6 +1174,7 @@ impl WasmScriptEngine {
         let payload = run_sync_wasm_call(|| {
             live.bindings
                 .call_ws_script_handler(&mut live.store, &topic, &payload)
+                .map_err(anyhow::Error::from)
                 .with_context(|| format!("[wasm] running wasm script {}", self.path.display()))
         })
         .map_err(|err| {
@@ -1221,6 +1225,7 @@ impl WasmScriptEngine {
         live.store.data_mut().reset_effects();
         result
             .map(|_| ())
+            .map_err(anyhow::Error::from)
             .context("telemetry callback")
             .map_err(|err| {
                 self.runtime_failure(limits.quarantine_on_error, "telemetry callback trap");
@@ -1243,6 +1248,7 @@ impl WasmScriptEngine {
             run_sync_wasm_call(|| {
                 live.bindings
                     .call_on_destroy(&mut live.store)
+                    .map_err(anyhow::Error::from)
                     .with_context(|| format!("[wasm] running on-destroy {}", self.path.display()))
             })?;
         }

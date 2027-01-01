@@ -47,6 +47,8 @@ pub mod overlay_data_api;
 pub mod overlay_vars;
 pub mod packet_fragment;
 pub mod proxy;
+#[cfg(feature = "wasm-ui-state")]
+pub mod renderer_wasm;
 #[cfg(feature = "wasm-scripting")]
 pub mod script_wasm;
 pub mod sdr_snapshot;
@@ -57,12 +59,10 @@ pub mod ssl;
 pub mod ssl_openssl;
 pub mod ssl_rustls;
 pub mod touch;
-#[cfg(feature = "slint-ui")]
 pub mod ui_assets;
-#[cfg(feature = "slint-ui")]
 pub mod ui_engine;
 pub mod ui_layout;
-#[cfg(feature = "slint-ui-wasm-state")]
+#[cfg(feature = "wasm-ui-state")]
 pub mod ui_wasm;
 pub mod usb_functionfs;
 pub mod usb_stream;
@@ -75,3 +75,4 @@ pub mod wasm_hooks_web;
 pub mod web;
 
 mod vehicle_data;
+pub mod wasm_frame_transport;

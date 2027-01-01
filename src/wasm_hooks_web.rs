@@ -154,6 +154,11 @@ async fn runtime_info(
         "wit_world": "packet-hook",
         "wit_api_version": "1.0.0",
         "wit_sha256": hex::encode(Sha256::digest(include_bytes!("../wit/world.wit"))),
+        "dual_render_wit_package": "aa:proxy:dual-render",
+        "dual_render_wit_world": "dual-wasm-render",
+        "dual_render_wit_api_version": "1.0.0",
+        "dual_render_wit_sha256": hex::encode(Sha256::digest(include_bytes!("../wit/dual-render/v1/world.wit"))),
+        "dual_render_default_renderer": crate::inject_displays::DEFAULT_UI_WASM_RENDERER_PATH,
         "features": ["app-services", "vehicle-data", "ws-events", "automatic-audio-source", "vec-rest-v2", "chunked-wasm-upload", "app-services-rest"]
     })))
 }

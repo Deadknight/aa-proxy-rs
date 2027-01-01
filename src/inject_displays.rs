@@ -199,6 +199,8 @@ impl Default for InjectDisplaysFile {
 }
 
 /// A screen connected to this device which shows one of the Android Auto displays.
+pub const DEFAULT_UI_WASM_RENDERER_PATH: &str = "/data/wasm-ui/dual_wasm_slint_renderer.wasm";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DrmOutputProfile {
@@ -240,6 +242,9 @@ pub struct DrmOutputProfile {
     /// Component path used when `ui_wasm_state` is enabled.
     #[serde(default, skip_serializing_if = "path_buf_is_empty")]
     pub ui_wasm_guest: PathBuf,
+    /// Optional renderer component path. Empty or unavailable paths use the in-process renderer.
+    #[serde(default, skip_serializing_if = "path_buf_is_empty")]
+    pub ui_wasm_renderer: PathBuf,
     /// Composite the selected WASM UI into the decoded video channel selected by `display`.
     /// This is opt-in, default-off, and uses unrotated source-frame coordinates.
     #[serde(default)]
@@ -275,6 +280,7 @@ impl Default for DrmOutputProfile {
             ui_debug_overlay: false,
             ui_wasm_state: false,
             ui_wasm_guest: PathBuf::new(),
+            ui_wasm_renderer: PathBuf::from(DEFAULT_UI_WASM_RENDERER_PATH),
             ui_wasm_video_overlay: false,
             ui_wasm_video_overlay_allowlist: Vec::new(),
             ui_wasm_video_overlay_default: None,
@@ -891,12 +897,16 @@ mod tests {
         std::fs::write(
             &path,
             "[[outputs]]\nid = \"hdmi-1\"\nenabled = true\nconnector = \"HDMI-A-1\"\n\
-             ui_wasm_state = true\nui_only = true\n",
+             ui_wasm_state = true\nui_only = true\nui_wasm_renderer = \"/tmp/dual-renderer.wasm\"\n",
         )
         .unwrap();
         let outputs = drm_outputs(&path).unwrap();
         assert!(outputs[0].ui_wasm_state);
         assert!(outputs[0].ui_only);
+        assert_eq!(
+            outputs[0].ui_wasm_renderer,
+            PathBuf::from("/tmp/dual-renderer.wasm")
+        );
 
         std::fs::write(
             &path,
