@@ -32,6 +32,14 @@ interface ui-state {
         alpha: u8,
     }
 
+    // Pointer routing is independent from keyboard focus. Interactive nodes
+    // default to consume; pass-through still paints and can be focused.
+    enum pointer-policy {
+        consume,
+        pass-through,
+        observe,
+    }
+
     // Widget properties are intentionally typed and open-ended. Hosts ignore
     // unknown names, so new Slint properties can be added without changing the
     // layout-node shape.
@@ -42,6 +50,7 @@ interface ui-state {
         boolean(bool),
         color(color),
         strings(list<string>),
+        pointer-policy(pointer-policy),
     }
 
     record property {

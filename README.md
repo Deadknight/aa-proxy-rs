@@ -37,6 +37,7 @@ The project initially focused on supporting the Raspberry Pi, but has since grow
   - **Media tap registry & reverse bridge** – dynamically expose media streams to [companion app](https://aa-proxy.github.io/docs/companion-app) via reverse TCP bridge
   - **Album art injection** – override album artwork from static images, uploads, or live injected display frames
   - **[Video overlay](#video-overlay)** – draw any live text (e.g. OBD values, board temperature, alerts) on top of the Android Auto video; opt-in via `overlay_enabled`
+  - **WASM UI pointer policies** – interactive guest widgets default to `consume`; typed `pass-through` and `observe` policies control whether Android Auto also receives touches, without coupling pointer routing to keyboard focus
   - **Event injection** – key event injection via `/inject_event` and rotary controller support via `/inject_rotary`
   - **WASM scripting** – write hooks that modify AA packets on the fly via `wasmtime`
     - Persistent script state and lifecycle hooks

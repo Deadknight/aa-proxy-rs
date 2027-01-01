@@ -7,7 +7,7 @@
 use crate::ui_assets::{AssetKind, GuestAssetRegistry};
 use crate::ui_engine::UiState;
 pub use crate::ui_engine::UiWidgetEvent;
-use crate::ui_layout::{LayoutElement, LayoutNode, LayoutProperties, LayoutTree};
+use crate::ui_layout::{LayoutElement, LayoutNode, LayoutProperties, LayoutTree, PointerPolicy};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GuestStateValues {
@@ -35,8 +35,9 @@ pub mod bindings {
 
 use bindings::aa_proxy::slint_wasm_test::ui_state::{
     AssetKind as WitAssetKind, Host as UiStateHost, LayoutElement as WitLayoutElement,
-    LayoutNode as WitLayoutNode, Property as WitProperty, PropertyValue as WitPropertyValue,
-    RuntimeOutput as WitRuntimeOutput, StateUpdate, WidgetEvent as WitWidgetEvent,
+    LayoutNode as WitLayoutNode, PointerPolicy as WitPointerPolicy, Property as WitProperty,
+    PropertyValue as WitPropertyValue, RuntimeOutput as WitRuntimeOutput, StateUpdate,
+    WidgetEvent as WitWidgetEvent,
 };
 use bindings::UiScript;
 
@@ -407,6 +408,13 @@ fn apply_property(properties: &mut LayoutProperties, property: WitProperty) {
             properties.stroke = Some([value.red, value.green, value.blue, value.alpha])
         }
         ("stroke-width", WitPropertyValue::Number(value)) => properties.stroke_width = Some(value),
+        ("pointer-policy", WitPropertyValue::PointerPolicy(value)) => {
+            properties.pointer_policy = match value {
+                WitPointerPolicy::Consume => PointerPolicy::Consume,
+                WitPointerPolicy::PassThrough => PointerPolicy::PassThrough,
+                WitPointerPolicy::Observe => PointerPolicy::Observe,
+            }
+        }
         _ => {}
     }
 }
@@ -896,6 +904,46 @@ mod tests {
             Some(true)
         );
         assert_eq!(merged.root, before.root);
+    }
+
+    #[test]
+    fn typed_pointer_policy_property_maps_to_layout_policy() {
+        let mut adapter = UiStateAdapter::default();
+        adapter.begin_call();
+        adapter.apply(StateUpdate::SetLayoutNode(WitLayoutNode {
+            id: "root".into(),
+            parent: None,
+            order: 0,
+            element: WitLayoutElement::Window,
+            preferred_width: None,
+            preferred_height: None,
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: false,
+            z_index: 0,
+            text: None,
+            properties: Vec::new(),
+        }));
+        adapter.apply(StateUpdate::SetLayoutNode(WitLayoutNode {
+            id: "decorative".into(),
+            parent: Some("root".into()),
+            order: 0,
+            element: WitLayoutElement::Rectangle,
+            preferred_width: Some(100.0),
+            preferred_height: Some(40.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 1,
+            text: None,
+            properties: vec![WitProperty {
+                name: "pointer-policy".into(),
+                value: WitPropertyValue::PointerPolicy(WitPointerPolicy::PassThrough),
+            }],
+        }));
+        let layout = adapter.state().layout.expect("layout");
+        let snapshot = layout.layout((200, 100));
+        assert_eq!(snapshot.pointer_policy_at(50.0, 20.0), None);
     }
 
     #[test]

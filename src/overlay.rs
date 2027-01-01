@@ -1245,29 +1245,84 @@ pub(crate) fn wasm_video_overlay_touch_enabled(_channel: u8) -> bool {
 }
 
 #[cfg(feature = "slint-ui-wasm-state")]
-pub(crate) fn wasm_video_overlay_touch_target(
+pub(crate) fn wasm_video_overlay_touch_target_and_policy(
     channel: u8,
     x: f32,
     y: f32,
-) -> Option<(String, crate::ui_layout::LayoutRect)> {
+) -> Option<(
+    String,
+    crate::ui_layout::LayoutRect,
+    crate::ui_layout::PointerPolicy,
+)> {
     WASM_VIDEO_OVERLAY_LAYOUTS
         .lock()
         .ok()
         .and_then(|layouts| layouts.get(&channel).cloned())
         .and_then(|entry| {
             let snapshot = entry.layout.model.layout(entry.size);
-            let id = snapshot.hit_test(x, y)?;
-            let placement = snapshot
-                .placements
-                .iter()
-                .find(|placement| placement.id == id)?;
-            Some((placement.id.clone(), placement.rect))
+            if entry.layout.keyboard_visible {
+                let keyboard_top = entry.size.1 as f32
+                    - crate::ui_engine::KEYBOARD_HEIGHT.min(entry.size.1 as f32);
+                if x >= 0.0
+                    && y >= keyboard_top
+                    && x < entry.size.0 as f32
+                    && y < entry.size.1 as f32
+                {
+                    return Some((
+                        "__keyboard__".to_string(),
+                        crate::ui_layout::LayoutRect {
+                            left: 0.0,
+                            top: keyboard_top,
+                            width: entry.size.0 as f32,
+                            height: entry.size.1 as f32 - keyboard_top,
+                        },
+                        crate::ui_layout::PointerPolicy::Consume,
+                    ));
+                }
+            }
+            let placement = snapshot.hit_test_placement(x, y)?;
+            Some((
+                placement.id.clone(),
+                placement.rect,
+                placement.pointer_policy,
+            ))
         })
 }
 
 #[cfg(feature = "slint-ui-wasm-state")]
+pub(crate) fn wasm_video_overlay_touch_target(
+    channel: u8,
+    x: f32,
+    y: f32,
+) -> Option<(String, crate::ui_layout::LayoutRect)> {
+    wasm_video_overlay_touch_target_and_policy(channel, x, y).map(|(id, rect, _)| (id, rect))
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+pub(crate) fn wasm_video_overlay_touch_policy(
+    channel: u8,
+    x: f32,
+    y: f32,
+) -> Option<crate::ui_layout::PointerPolicy> {
+    wasm_video_overlay_touch_target_and_policy(channel, x, y).map(|(_, _, policy)| policy)
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
 pub(crate) fn wasm_video_overlay_touch_hit(channel: u8, x: f32, y: f32) -> bool {
-    wasm_video_overlay_touch_target(channel, x, y).is_some()
+    wasm_video_overlay_touch_policy(channel, x, y).is_some()
+}
+
+#[cfg(not(feature = "slint-ui-wasm-state"))]
+pub(crate) fn wasm_video_overlay_touch_target_and_policy(
+    _channel: u8,
+    _x: f32,
+    _y: f32,
+) -> Option<(
+    String,
+    crate::ui_layout::LayoutRect,
+    crate::ui_layout::PointerPolicy,
+)> {
+    None
 }
 
 #[cfg(not(feature = "slint-ui-wasm-state"))]
@@ -1276,6 +1331,15 @@ pub(crate) fn wasm_video_overlay_touch_target(
     _x: f32,
     _y: f32,
 ) -> Option<(String, crate::ui_layout::LayoutRect)> {
+    None
+}
+
+#[cfg(not(feature = "slint-ui-wasm-state"))]
+pub(crate) fn wasm_video_overlay_touch_policy(
+    _channel: u8,
+    _x: f32,
+    _y: f32,
+) -> Option<crate::ui_layout::PointerPolicy> {
     None
 }
 
@@ -1294,6 +1358,34 @@ pub(crate) fn queue_wasm_video_pointer(channel: u8, event: crate::ui_engine::UiP
         }
         events.push_back(event);
     }
+}
+
+#[cfg(all(test, feature = "slint-ui-wasm-state"))]
+pub(crate) fn install_test_wasm_video_overlay_layout(
+    channel: u8,
+    layout: crate::ui_layout::LayoutTree,
+    size: (usize, usize),
+) {
+    if let Ok(mut layouts) = WASM_VIDEO_OVERLAY_LAYOUTS.lock() {
+        layouts.insert(
+            channel,
+            WasmVideoOverlayLayout {
+                layout: crate::drm_output::UiOverlayLayout::from_model(layout),
+                size,
+            },
+        );
+    }
+}
+
+#[cfg(all(test, feature = "slint-ui-wasm-state"))]
+pub(crate) fn take_test_wasm_video_pointer_events(
+    channel: u8,
+) -> Vec<crate::ui_engine::UiPointerEvent> {
+    WASM_VIDEO_OVERLAY_INPUT
+        .lock()
+        .ok()
+        .and_then(|mut input| input.remove(&channel))
+        .unwrap_or_default()
 }
 
 struct Stage1Job {
@@ -2951,10 +3043,13 @@ fn render_wasm_video_overlay(channel: u8, frame: &mut YuvFrame) -> bool {
         if let Ok(mut layouts) = WASM_VIDEO_OVERLAY_LAYOUTS.lock() {
             layouts.insert(
                 channel,
-                WasmVideoOverlayLayout {
-                    layout: crate::drm_output::UiOverlayLayout::from_model(layout),
-                    size: (frame.width, frame.height),
+            WasmVideoOverlayLayout {
+                layout: crate::drm_output::UiOverlayLayout {
+                    model: layout,
+                    keyboard_visible: state.engine.keyboard_visible(),
                 },
+                size: (frame.width, frame.height),
+            },
             );
         }
         let rendered = state.engine.render();

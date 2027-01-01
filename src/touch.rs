@@ -300,9 +300,11 @@ pub(crate) struct HuInputRoute {
 
 /// Routes absolute HU/DHU touch or absolute-touchpad reports to a selected WASM video overlay.
 ///
-/// The report remains owned by the normal forwarding path. Only a pointer report whose DOWN
-/// lands on an interactive overlay region is queued; later MOVE/UP packets stay with that
-/// overlay gesture even if the pointer leaves it. Relative input is deliberately unsupported.
+/// Returns `true` when the captured gesture has `consume` policy and the caller must drop the
+/// report. `observe` gestures are queued while remaining on the normal forwarding path;
+/// pass-through and transparent regions are not queued. Later MOVE/UP packets stay with the
+/// initial gesture policy even if the pointer leaves it. Relative input is deliberately
+/// unsupported.
 #[cfg(feature = "slint-ui-wasm-state")]
 pub(crate) fn route_hu_input_to_wasm_overlay(
     pkt: &Packet,
@@ -310,13 +312,13 @@ pub(crate) fn route_hu_input_to_wasm_overlay(
     active: &mut HashMap<u8, bool>,
     last_position: &mut HashMap<u8, HuOverlayPosition>,
     warned: &mut HashSet<u8>,
-) {
+) -> bool {
     let message_id = (InputMessageId::INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes();
     if !pkt.payload.starts_with(&message_id) {
-        return;
+        return false;
     }
     let Some(route) = routes.get(&pkt.channel) else {
-        return;
+        return false;
     };
     let Ok(report) = InputReport::parse_from_bytes(&pkt.payload[2..]) else {
         if warned.insert(pkt.channel) {
@@ -325,7 +327,7 @@ pub(crate) fn route_hu_input_to_wasm_overlay(
                 NAME, pkt.channel
             );
         }
-        return;
+        return false;
     };
     let Some(pointer) = report
         .touch_event
@@ -339,7 +341,7 @@ pub(crate) fn route_hu_input_to_wasm_overlay(
                 NAME, pkt.channel
             );
         }
-        return;
+        return false;
     };
     let action = match pointer.action() {
         PointerAction::ACTION_DOWN => crate::ui_engine::UiPointerAction::Down,
@@ -355,7 +357,7 @@ pub(crate) fn route_hu_input_to_wasm_overlay(
                     pointer.action()
                 );
             }
-            return;
+            return false;
         }
     };
     let pointer_index = pointer.action_index() as usize;
@@ -377,19 +379,20 @@ pub(crate) fn route_hu_input_to_wasm_overlay(
                 }
                 active.remove(&pkt.channel);
                 last_position.remove(&pkt.channel);
-                return;
+                return false;
             };
-            let target = overlay::wasm_video_overlay_touch_target(
+            let target = overlay::wasm_video_overlay_touch_target_and_policy(
                 route.video_channel,
                 position.video.0,
                 position.video.1,
             );
+            let policy = target.as_ref().map(|(_, _, policy)| *policy);
             let hit = target.is_some();
             if matches!(
                 action,
                 crate::ui_engine::UiPointerAction::Down | crate::ui_engine::UiPointerAction::Up
             ) {
-                if let Some((id, rect)) = target.as_ref() {
+                if let Some((id, rect, _)) = target.as_ref() {
                     debug!(
                         "{} HU pointer input={:#04x} video={:#04x} action={:?} raw=({}, {}) panel=({:.1},{:.1}) source=({:.1},{:.1}) target={} rect=({:.1},{:.1},{:.1},{:.1})",
                         NAME,
@@ -424,8 +427,11 @@ pub(crate) fn route_hu_input_to_wasm_overlay(
                     );
                 }
             }
-            active.insert(pkt.channel, hit);
             if hit {
+                active.insert(
+                    pkt.channel,
+                    policy == Some(crate::ui_layout::PointerPolicy::Consume),
+                );
                 last_position.insert(pkt.channel, position);
                 let (raw_x, raw_y) = pointer_data
                     .map(|pointer_data| {
@@ -452,16 +458,23 @@ pub(crate) fn route_hu_input_to_wasm_overlay(
                         display_y: position.video.1.round().max(0.0) as u32,
                     },
                 );
+            } else {
+                active.remove(&pkt.channel);
+                last_position.remove(&pkt.channel);
             }
+            policy == Some(crate::ui_layout::PointerPolicy::Consume)
         }
         crate::ui_engine::UiPointerAction::Move | crate::ui_engine::UiPointerAction::Up => {
-            if !active.get(&pkt.channel).copied().unwrap_or(false) {
+            let Some(consumes) = active.get(&pkt.channel).copied() else {
                 if action == crate::ui_engine::UiPointerAction::Up {
                     active.remove(&pkt.channel);
                     last_position.remove(&pkt.channel);
                 }
-                return;
-            }
+                return false;
+            };
+            // `active` presence captures the gesture; its value controls only whether the
+            // original HU report is consumed. Observe gestures must still deliver MOVE/UP to the
+            // guest even though their reports continue through the normal forwarding path.
             let position = mapped.or_else(|| last_position.get(&pkt.channel).copied());
             if let Some(position) = position {
                 last_position.insert(pkt.channel, position);
@@ -495,6 +508,7 @@ pub(crate) fn route_hu_input_to_wasm_overlay(
                 active.remove(&pkt.channel);
                 last_position.remove(&pkt.channel);
             }
+            consumes
         }
     }
 }
@@ -506,7 +520,8 @@ pub(crate) fn route_hu_input_to_wasm_overlay(
     _active: &mut HashMap<u8, bool>,
     _last_position: &mut HashMap<u8, HuOverlayPosition>,
     _warned: &mut HashSet<u8>,
-) {
+) -> bool {
+    false
 }
 
 /// Where a touch gesture is sent.
@@ -524,11 +539,17 @@ enum TouchTarget {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TouchRouting {
     active: Option<TouchTarget>,
+    observing: bool,
 }
 
 impl TouchRouting {
     fn route(&mut self, action: PointerAction, in_overlay: bool) -> TouchTarget {
-        self.route_target(action, in_overlay, None)
+        self.route_target_with_policy(
+            action,
+            in_overlay.then_some(crate::ui_layout::PointerPolicy::Consume),
+            None,
+        )
+        .0
     }
 
     fn route_target(
@@ -537,20 +558,59 @@ impl TouchRouting {
         in_overlay: bool,
         video_overlay: Option<(u8, bool)>,
     ) -> TouchTarget {
+        self.route_target_with_policy(
+            action,
+            in_overlay.then_some(crate::ui_layout::PointerPolicy::Consume),
+            video_overlay.map(|(channel, hit)| {
+                (
+                    channel,
+                    hit.then_some(crate::ui_layout::PointerPolicy::Consume),
+                )
+            }),
+        )
+        .0
+    }
+
+    fn route_target_with_policy(
+        &mut self,
+        action: PointerAction,
+        local_policy: Option<crate::ui_layout::PointerPolicy>,
+        video_overlay: Option<(u8, Option<crate::ui_layout::PointerPolicy>)>,
+    ) -> (TouchTarget, bool) {
         match action {
             PointerAction::ACTION_DOWN => {
-                let target = if let Some((channel, true)) = video_overlay {
-                    TouchTarget::VideoOverlay(channel)
-                } else if in_overlay {
-                    TouchTarget::Overlay
+                let (target, policy) = if let Some((
+                    channel,
+                    Some(
+                        policy @ (crate::ui_layout::PointerPolicy::Consume
+                        | crate::ui_layout::PointerPolicy::Observe),
+                    ),
+                )) = video_overlay
+                {
+                    (TouchTarget::VideoOverlay(channel), policy)
+                } else if let Some(
+                    policy @ (crate::ui_layout::PointerPolicy::Consume
+                    | crate::ui_layout::PointerPolicy::Observe),
+                ) = local_policy
+                {
+                    (TouchTarget::Overlay, policy)
                 } else {
-                    TouchTarget::Phone
+                    (
+                        TouchTarget::Phone,
+                        crate::ui_layout::PointerPolicy::PassThrough,
+                    )
                 };
                 self.active = Some(target);
-                target
+                self.observing = policy == crate::ui_layout::PointerPolicy::Observe;
+                (target, self.observing)
             }
-            PointerAction::ACTION_UP => self.active.take().unwrap_or(TouchTarget::Phone),
-            _ => self.active.unwrap_or(TouchTarget::Phone),
+            PointerAction::ACTION_UP => {
+                let target = self.active.take().unwrap_or(TouchTarget::Phone);
+                let observing = self.observing;
+                self.observing = false;
+                (target, observing)
+            }
+            _ => (self.active.unwrap_or(TouchTarget::Phone), self.observing),
         }
     }
 }
@@ -884,26 +944,24 @@ fn run_device(
                 y - geometry.scanout_origin.1 as f32,
             )
         });
-        let local_hit = panel_position
-            .filter(|_| local_ui)
-            .map(|(x, y)| {
-                crate::drm_output::overlay_contains_in_scanout_for_layout(
-                    transform.screen_size,
-                    transform.output_transform,
-                    &ui_layout,
-                    x,
-                    y,
-                )
-            })
-            .unwrap_or(false);
-        let video_hit = video_position
+        let local_policy = panel_position.filter(|_| local_ui).and_then(|(x, y)| {
+            crate::drm_output::overlay_pointer_policy_in_scanout_for_layout(
+                transform.screen_size,
+                transform.output_transform,
+                &ui_layout,
+                x,
+                y,
+            )
+        });
+        let video_policy = video_position
             .filter(|_| video_overlay.is_some())
-            .map(|(x, y)| overlay::wasm_video_overlay_touch_hit(video_overlay.unwrap(), x, y))
-            .unwrap_or(false);
-        let target = routing.route_target(
+            .and_then(|(x, y)| {
+                overlay::wasm_video_overlay_touch_policy(video_overlay.unwrap(), x, y)
+            });
+        let (target, observe_underlying) = routing.route_target_with_policy(
             sample.action,
-            local_hit,
-            video_overlay.map(|channel| (channel, video_hit)),
+            local_policy,
+            video_overlay.map(|channel| (channel, video_policy)),
         );
         let send_to_ui = target == TouchTarget::Overlay;
         let send_to_video = matches!(target, TouchTarget::VideoOverlay(_));
@@ -959,7 +1017,9 @@ fn run_device(
                     },
                 );
             }
-            continue;
+            if !observe_underlying {
+                continue;
+            }
         }
         if send_to_video {
             if let TouchTarget::VideoOverlay(video_channel) = target {
@@ -992,7 +1052,9 @@ fn run_device(
                     last_video_position = None;
                 }
             }
-            continue;
+            if !observe_underlying {
+                continue;
+            }
         }
         let Some(channel) = channel else {
             continue;
@@ -1353,6 +1415,50 @@ mod tests {
     }
 
     #[test]
+    fn observe_pointer_policy_forwards_and_delivers_to_overlay() {
+        let mut routing = TouchRouting::default();
+        let observe = Some(crate::ui_layout::PointerPolicy::Observe);
+        assert_eq!(
+            routing.route_target_with_policy(DOWN, observe, None),
+            (TouchTarget::Overlay, true)
+        );
+        assert_eq!(
+            routing.route_target_with_policy(MOVED, None, None),
+            (TouchTarget::Overlay, true)
+        );
+        assert_eq!(
+            routing.route_target_with_policy(UP, None, None),
+            (TouchTarget::Overlay, true)
+        );
+
+        assert_eq!(
+            routing.route_target_with_policy(
+                DOWN,
+                Some(crate::ui_layout::PointerPolicy::PassThrough),
+                None,
+            ),
+            (TouchTarget::Phone, false)
+        );
+        assert_eq!(
+            routing.route_target_with_policy(
+                DOWN,
+                Some(crate::ui_layout::PointerPolicy::Consume),
+                None,
+            ),
+            (TouchTarget::Overlay, false),
+            "default consume still captures the guest event without forwarding it"
+        );
+        assert_eq!(
+            routing.route_target_with_policy(MOVED, None, None),
+            (TouchTarget::Overlay, false)
+        );
+        assert_eq!(
+            routing.route_target_with_policy(UP, None, None),
+            (TouchTarget::Overlay, false)
+        );
+    }
+
+    #[test]
     fn video_overlay_mapping_uses_inverse_output_transform() {
         let profile = DrmOutputProfile {
             rotation: 90,
@@ -1468,6 +1574,150 @@ mod tests {
         assert_eq!(
             transform.map(1280, 720, (2560, 1440)).unwrap().video,
             (960.0, 540.0)
+        );
+    }
+
+    #[cfg(feature = "slint-ui-wasm-state")]
+    #[test]
+    fn main_video_default_consume_queues_input_report_and_drops_hu_packet() {
+        let channel = 0x02;
+        let input_channel = 0x03;
+        let layout = crate::ui_layout::LayoutTree::new(vec![
+            crate::ui_layout::LayoutNode::window("root"),
+            crate::ui_layout::LayoutNode {
+                id: "button".into(),
+                parent: Some("root".into()),
+                order: 0,
+                element: crate::ui_layout::LayoutElement::Button,
+                preferred_width: Some(1280.0),
+                preferred_height: Some(720.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 1,
+                text: Some("Button".into()),
+                properties: Default::default(),
+            },
+        ])
+        .expect("valid main guest layout");
+        overlay::install_test_wasm_video_overlay_layout(channel, layout, (1280, 720));
+
+        let output = output(
+            DrmOutputProfile {
+                ui_wasm_video_overlay: true,
+                ..DrmOutputProfile::default()
+            },
+            (1280, 720),
+        );
+        let route = HuInputRoute {
+            video_channel: channel,
+            input_size: (1280, 720),
+            transform: HuInputTransform::new(&output),
+        };
+        let routes = HashMap::from([(input_channel, route)]);
+        let mut active = HashMap::new();
+        let mut last_position = HashMap::new();
+        let mut warned = HashSet::new();
+
+        let down = build_touch_packet(input_channel, (935, 120), DOWN, 1).expect("DOWN packet");
+        assert!(
+            route_hu_input_to_wasm_overlay(
+                &down,
+                &routes,
+                &mut active,
+                &mut last_position,
+                &mut warned,
+            ),
+            "default consume must drop the HU report after queueing it for the main guest"
+        );
+        assert_eq!(active.get(&input_channel), Some(&true));
+        assert_eq!(
+            overlay::take_test_wasm_video_pointer_events(channel).len(),
+            1
+        );
+
+        let up = build_touch_packet(input_channel, (935, 120), UP, 2).expect("UP packet");
+        assert!(
+            route_hu_input_to_wasm_overlay(
+                &up,
+                &routes,
+                &mut active,
+                &mut last_position,
+                &mut warned,
+            ),
+            "the captured main gesture remains consume through UP"
+        );
+        assert!(active.is_empty());
+        assert_eq!(
+            overlay::take_test_wasm_video_pointer_events(channel).len(),
+            1
+        );
+        overlay::take_test_wasm_video_pointer_events(channel);
+    }
+
+    #[cfg(feature = "slint-ui-wasm-state")]
+    #[test]
+    fn observe_video_gesture_queues_move_and_up_without_consuming_hu_reports() {
+        let channel = 0x7f;
+        let input_channel = 0x7e;
+        let mut properties = crate::ui_layout::LayoutProperties::default();
+        properties.pointer_policy = crate::ui_layout::PointerPolicy::Observe;
+        let layout = crate::ui_layout::LayoutTree::new(vec![
+            crate::ui_layout::LayoutNode::window("root"),
+            crate::ui_layout::LayoutNode {
+                id: "button".into(),
+                parent: Some("root".into()),
+                order: 0,
+                element: crate::ui_layout::LayoutElement::Button,
+                preferred_width: Some(1280.0),
+                preferred_height: Some(720.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 1,
+                text: Some("Button".into()),
+                properties,
+            },
+        ])
+        .expect("valid observed guest layout");
+        overlay::install_test_wasm_video_overlay_layout(channel, layout, (1280, 720));
+
+        let output = output(
+            DrmOutputProfile {
+                ui_wasm_video_overlay: true,
+                ..DrmOutputProfile::default()
+            },
+            (1280, 720),
+        );
+        let route = HuInputRoute {
+            video_channel: channel,
+            input_size: (1280, 720),
+            transform: HuInputTransform::new(&output),
+        };
+        let routes = HashMap::from([(input_channel, route)]);
+        let mut active = HashMap::new();
+        let mut last_position = HashMap::new();
+        let mut warned = HashSet::new();
+
+        for (action, timestamp) in [(DOWN, 1), (MOVED, 2), (UP, 3)] {
+            let pkt =
+                build_touch_packet(input_channel, (935, 120), action, timestamp).expect("packet");
+            assert!(
+                !route_hu_input_to_wasm_overlay(
+                    &pkt,
+                    &routes,
+                    &mut active,
+                    &mut last_position,
+                    &mut warned,
+                ),
+                "observe policy must forward the HU report"
+            );
+        }
+        assert!(active.is_empty());
+        assert_eq!(
+            overlay::take_test_wasm_video_pointer_events(channel).len(),
+            3,
+            "observe must deliver the complete gesture to the guest"
         );
     }
 

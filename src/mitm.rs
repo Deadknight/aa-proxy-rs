@@ -174,6 +174,10 @@ pub struct ModifyContext {
     pub(crate) audio_channels: Vec<u8>,
     pub(crate) ev_tx: Sender<EvTaskCommand>,
     pub(crate) input_channel: Option<u8>,
+    /// Every HU-advertised input-source service channel. `input_channel` remains the
+    /// legacy primary channel used by the REST input injector; packet routing must not
+    /// assume the first service is the only display.
+    pub(crate) hu_input_channels: HashSet<u8>,
     pub(crate) hu_tx: Option<Sender<Packet>>,
     /// Clock of the touches from our own touchscreens; `None` if there are none.
     pub(crate) touch_clock: Option<Arc<crate::touch::TouchClock>>,
@@ -2458,9 +2462,9 @@ fn location_to_json(loc: &protos::LocationData) -> serde_json::Value {
 }
 
 /// Returns the timestamp of an input report of the car.
-fn hu_input_report_timestamp(pkt: &Packet, input_channel: Option<u8>) -> Option<u64> {
+fn hu_input_report_timestamp(pkt: &Packet, input_channels: &HashSet<u8>) -> Option<u64> {
     let message_id = (INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes();
-    if Some(pkt.channel) != input_channel || !pkt.payload.starts_with(&message_id) {
+    if !input_channels.contains(&pkt.channel) || !pkt.payload.starts_with(&message_id) {
         return None;
     }
     InputReport::parse_from_bytes(&pkt.payload[2..])
@@ -2522,16 +2526,8 @@ fn refresh_hu_input_overlay_routes(
             Ok(channel) => channel,
             Err(_) => continue,
         };
-        if !source.has_display_id() {
-            if !output_transforms.is_empty() {
-                warn!(
-                    "{} HU input channel {:#04x} has no display_id; refusing to guess a WASM video overlay target",
-                    get_name(ProxyType::HeadUnit),
-                    input_channel
-                );
-            }
-            continue;
-        }
+        let source_display_id = source.display_id();
+        let source_has_display_id = source.has_display_id();
 
         let input_size = source
             .touchscreen
@@ -2567,8 +2563,16 @@ fn refresh_hu_input_overlay_routes(
                 let sink = svc.media_sink_service.as_ref()?;
                 let is_video = !sink.video_configs.is_empty()
                     || sink.available_type() == MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP;
+                let display_matches = if source_has_display_id {
+                    sink.has_display_id() && sink.display_id() == source_display_id
+                } else {
+                    // DHU's built-in touchscreen advertises the main input source without
+                    // the optional display_id. The protocol's default display is MAIN; only
+                    // use that conservative fallback, never a cluster/AUX stream.
+                    sink.display_type() == DisplayType::DISPLAY_TYPE_MAIN
+                };
                 (is_video
-                    && sink.display_id() == source.display_id()
+                    && display_matches
                     && matches!(
                         sink.display_type(),
                         DisplayType::DISPLAY_TYPE_MAIN | DisplayType::DISPLAY_TYPE_CLUSTER
@@ -2599,6 +2603,14 @@ fn refresh_hu_input_overlay_routes(
             continue;
         }
         let video_channel = candidates[0];
+        if !source_has_display_id {
+            info!(
+                "{} HU input channel {:#04x} has no display_id; using the selected MAIN WASM video overlay channel {:#04x}",
+                get_name(ProxyType::HeadUnit),
+                input_channel,
+                video_channel
+            );
+        }
         ctx.hu_input_overlay_routes.insert(
             input_channel,
             crate::touch::HuInputRoute {
@@ -2651,18 +2663,45 @@ pub async fn pkt_modify_hook(
     }
 
     if proxy_type == ProxyType::HeadUnit && flow == PacketFlow::FromEndpoint {
-        if let Some(clock) = &ctx.touch_clock {
-            if let Some(timestamp) = hu_input_report_timestamp(pkt, ctx.input_channel) {
-                clock.observe(timestamp);
+        let input_report_id = (INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes();
+        if ctx.hu_input_channels.contains(&pkt.channel) && pkt.payload.starts_with(&input_report_id)
+        {
+            match InputReport::parse_from_bytes(&pkt.payload[2..]) {
+                Ok(report) => {
+                    info!(
+                        "{} HU INPUT_REPORT channel={:#04x} timestamp={} touch={} touchpad={} key={} absolute={} relative={}",
+                        get_name(proxy_type),
+                        pkt.channel,
+                        report.timestamp(),
+                        report.touch_event.is_some(),
+                        report.touchpad_event.is_some(),
+                        report.key_event.is_some(),
+                        report.absolute_event.is_some(),
+                        report.relative_event.is_some()
+                    );
+                    if report.timestamp() != 0 {
+                        if let Some(clock) = &ctx.touch_clock {
+                            clock.observe(report.timestamp());
+                        }
+                    }
+                }
+                Err(err) => warn!(
+                    "{} HU INPUT_REPORT channel={:#04x} failed to parse: {:?}",
+                    get_name(proxy_type),
+                    pkt.channel,
+                    err
+                ),
             }
         }
-        crate::touch::route_hu_input_to_wasm_overlay(
+        if crate::touch::route_hu_input_to_wasm_overlay(
             pkt,
             &ctx.hu_input_overlay_routes,
             &mut ctx.hu_input_overlay_active,
             &mut ctx.hu_input_overlay_last_position,
             &mut ctx.hu_input_overlay_warned,
-        );
+        ) {
+            return Ok(PacketAction::Drop);
+        }
     }
 
     // Remember the real HU's own video focus (HU -> phone) so the media tap keyframe
@@ -2682,12 +2721,12 @@ pub async fn pkt_modify_hook(
 
     // HU button interception (only active when a handler command is configured)
     if proxy_type == ProxyType::HeadUnit && cfg.hu_button_handler.is_some() {
-        if let Some(input_ch) = ctx.input_channel {
+        if ctx.hu_input_channels.contains(&pkt.channel) {
             let action = handle_hu_input(
                 pkt,
                 &mut ctx.hu_input_state,
                 ctx.hu_tx.as_ref(),
-                input_ch,
+                pkt.channel,
                 cfg.hu_button_handler.as_deref(),
             )
             .await;
@@ -3938,19 +3977,54 @@ pub async fn pkt_modify_hook(
                 }
             }
 
-            // save input source channel
-            if let Some(svc) = msg
+            // Save every input-source channel. A HU can advertise one source per
+            // display; using only the first service drops/ignores reports from the
+            // main channel when cluster/AUX is listed first.
+            ctx.hu_input_channels.clear();
+            ctx.input_channel = None;
+            *input_channel.lock().await = None;
+            for svc in msg
                 .services
                 .iter()
-                .find(|svc| svc.input_source_service.is_some())
+                .filter(|svc| svc.input_source_service.is_some())
             {
-                ctx.input_channel = Some(svc.id() as u8);
-                let mut ic_lock = input_channel.lock().await;
-                *ic_lock = Some(svc.id() as u8);
+                let Ok(channel) = u8::try_from(svc.id()) else {
+                    continue;
+                };
+                ctx.hu_input_channels.insert(channel);
+                if ctx.input_channel.is_none() {
+                    ctx.input_channel = Some(channel);
+                    let mut ic_lock = input_channel.lock().await;
+                    *ic_lock = Some(channel);
+                }
+                if let Some(source) = svc.input_source_service.as_ref() {
+                    let touchscreen = source
+                        .touchscreen
+                        .first()
+                        .map(|touchscreen| (touchscreen.width(), touchscreen.height()));
+                    let absolute_touchpad = source
+                        .touchpad
+                        .iter()
+                        .find(|touchpad| touchpad.ui_absolute())
+                        .map(|touchpad| (touchpad.width(), touchpad.height()));
+                    info!(
+                        "{} <blue>input_source_service</> channel=<b>{:#04x}</> display_id={} touchscreen={:?} absolute_touchpad={:?}",
+                        get_name(proxy_type),
+                        channel,
+                        if source.has_display_id() {
+                            source.display_id().to_string()
+                        } else {
+                            "<default MAIN>".to_string()
+                        },
+                        touchscreen,
+                        absolute_touchpad
+                    );
+                }
+            }
+            if ctx.hu_input_channels.is_empty() {
                 info!(
-                    "{} <blue>input_source_service</> channel is: <b>{:#04x}</>",
-                    get_name(proxy_type),
-                    svc.id() as u8
+                    "{} <blue>input_source_service</>: none advertised in ServiceDiscoveryResponse",
+                    get_name(proxy_type)
                 );
             }
 
@@ -5450,6 +5524,7 @@ pub async fn proxy<D: IoDeviceTrait>(
         hu_sensor_channel: None,
         sensors: None,
         input_channel: None,
+        hu_input_channels: HashSet::new(),
         nav_channel: None,
         audio_channels: vec![],
         ev_tx,
@@ -6103,6 +6178,7 @@ mod tests {
             audio_channels: vec![],
             ev_tx,
             input_channel: None,
+            hu_input_channels: HashSet::new(),
             hu_tx: None,
             touch_clock: None,
             hu_input_overlay_routes: HashMap::new(),
@@ -6154,7 +6230,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_hu_touchscreen_to_selected_wasm_video_channel() {
+    fn maps_hu_touchscreen_without_display_id_to_selected_main_wasm_video_channel() {
         let mut msg = ServiceDiscoveryResponse::new();
 
         let mut video = VideoConfiguration::new();
@@ -6180,7 +6256,6 @@ mod tests {
         msg.services.push(aux_media);
 
         let mut source = InputSourceService::new();
-        source.set_display_id(0);
         let mut touchscreen = input_source_service::TouchScreen::new();
         touchscreen.set_width(1920);
         touchscreen.set_height(1080);
@@ -6252,11 +6327,15 @@ mod tests {
         );
         let pkt = test_packet(0x03, FRAME_TYPE_FIRST | FRAME_TYPE_LAST, None, &payload);
 
+        let input_channels = HashSet::from([0x03, 0x0b]);
         assert_eq!(
-            hu_input_report_timestamp(&pkt, Some(0x03)),
+            hu_input_report_timestamp(&pkt, &input_channels),
             Some(1_798_442_727_386_567_000)
         );
-        assert_eq!(hu_input_report_timestamp(&pkt, Some(0x0b)), None);
+        assert_eq!(
+            hu_input_report_timestamp(&pkt, &HashSet::from([0x0b])),
+            None
+        );
     }
 
     #[test]

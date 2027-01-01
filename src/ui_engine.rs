@@ -219,7 +219,7 @@ fn color(value: [u8; 4]) -> slint::Color {
 fn sort_render_placements(placements: &mut [crate::ui_layout::LayoutPlacement]) {
     placements.sort_by_key(|placement| placement.z_index);
 }
-const KEYBOARD_HEIGHT: f32 = 220.0;
+pub(crate) const KEYBOARD_HEIGHT: f32 = 220.0;
 
 fn keyboard_key_at(width: u32, height: u32, x: f32, y: f32) -> Option<&'static str> {
     let top = height as f32 - KEYBOARD_HEIGHT;
@@ -642,6 +642,7 @@ mod tests {
                 element: LayoutElement::Text,
                 rect: crate::ui_layout::LayoutRect::default(),
                 interactive: false,
+                pointer_policy: crate::ui_layout::PointerPolicy::PassThrough,
                 z_index: 5,
                 text: Some("Vehicle status".into()),
                 properties: crate::ui_layout::LayoutProperties::default(),
@@ -651,6 +652,7 @@ mod tests {
                 element: LayoutElement::Rectangle,
                 rect: crate::ui_layout::LayoutRect::default(),
                 interactive: false,
+                pointer_policy: crate::ui_layout::PointerPolicy::PassThrough,
                 z_index: 0,
                 text: None,
                 properties: crate::ui_layout::LayoutProperties::default(),
@@ -736,6 +738,40 @@ mod tests {
             .iter()
             .any(|event| event.event == "keyboard-close"));
         assert!(!engine.keyboard_visible());
+    }
+
+    #[test]
+    fn pass_through_line_edit_can_still_receive_keyboard_focus() {
+        let mut engine = WasmUiEngine::new(320, 320).expect("create keyboard host");
+        let mut input = LayoutNode {
+            id: "input".into(),
+            parent: Some("root".into()),
+            order: 0,
+            element: LayoutElement::LineEdit,
+            preferred_width: Some(240.0),
+            preferred_height: Some(48.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 1,
+            text: Some("seed".into()),
+            properties: Default::default(),
+        };
+        input.properties.pointer_policy = crate::ui_layout::PointerPolicy::PassThrough;
+        let layout = LayoutTree::new(vec![LayoutNode::window("root"), input]).unwrap();
+        engine.set_layout(&layout, (320, 320));
+        engine.dispatch_pointer(&UiPointerEvent {
+            x: 40.0,
+            y: 20.0,
+            action: UiPointerAction::Down,
+            panel_x: 40.0,
+            panel_y: 20.0,
+            raw_x: 40,
+            raw_y: 20,
+            display_x: 40,
+            display_y: 20,
+        });
+        assert!(engine.keyboard_visible());
     }
 
     #[test]
@@ -837,6 +873,220 @@ mod tests {
                 .filter(|event| matches!(event.id.as_str(), "check-box" | "switch"))
                 .all(|event| event.checked),
             "toggle callbacks must report the post-toggle checked state"
+        );
+    }
+
+    #[test]
+    fn keyboard_persists_across_key_layout_rebind_and_unrelated_controls() {
+        let mut engine = WasmUiEngine::new(320, 600).expect("create keyboard host");
+        let widget = |id: &str, order: u32, element: LayoutElement| LayoutNode {
+            id: id.into(),
+            parent: Some("root".into()),
+            order,
+            element,
+            preferred_width: Some(240.0),
+            preferred_height: Some(48.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 1,
+            text: Some(id.into()),
+            properties: Default::default(),
+        };
+        let initial = LayoutTree::new(vec![
+            LayoutNode::window("root"),
+            LayoutNode {
+                id: "input".into(),
+                parent: Some("root".into()),
+                order: 0,
+                element: LayoutElement::LineEdit,
+                preferred_width: Some(240.0),
+                preferred_height: Some(48.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 1,
+                text: Some("seed".into()),
+                properties: Default::default(),
+            },
+            widget("button", 1, LayoutElement::Button),
+            widget("check-box", 2, LayoutElement::CheckBox),
+            widget("switch", 3, LayoutElement::Switch),
+        ])
+        .expect("valid input/control layout");
+        engine.set_layout(&initial, (320, 600));
+        let pointer = |x: f32, y: f32, action| UiPointerEvent {
+            x,
+            y,
+            action,
+            panel_x: x,
+            panel_y: y,
+            raw_x: x as i32,
+            raw_y: y as i32,
+            display_x: x as u32,
+            display_y: y as u32,
+        };
+
+        engine.dispatch_pointer(&pointer(80.0, 20.0, UiPointerAction::Down));
+        engine.dispatch_pointer(&pointer(80.0, 20.0, UiPointerAction::Up));
+        assert!(engine.keyboard_visible());
+        engine.drain_widget_events();
+
+        let key_y = 600.0 - KEYBOARD_HEIGHT + 20.0;
+        engine.dispatch_pointer(&pointer(16.0, key_y, UiPointerAction::Down));
+        engine.dispatch_pointer(&pointer(16.0, key_y, UiPointerAction::Up));
+        let key_events = engine.drain_widget_events();
+        assert!(key_events.iter().any(|event| {
+            event.id == "input" && event.event == "key-input" && event.text == "1"
+        }));
+        assert!(
+            engine.keyboard_visible(),
+            "key input must not hide keyboard"
+        );
+
+        for (y, id, expected_event) in [
+            (72.0, "button", "clicked"),
+            (120.0, "check-box", "toggled"),
+            (168.0, "switch", "toggled"),
+        ] {
+            engine.dispatch_pointer(&pointer(80.0, y, UiPointerAction::Down));
+            engine.dispatch_pointer(&pointer(80.0, y, UiPointerAction::Up));
+            let events = engine.drain_widget_events();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.id == id && event.event == expected_event),
+                "expected {id} event, got {events:?}"
+            );
+            assert!(
+                engine.keyboard_visible(),
+                "{id} event must not hide keyboard"
+            );
+        }
+
+        let rebound = LayoutTree::new(
+            initial
+                .nodes()
+                .iter()
+                .cloned()
+                .map(|mut node| {
+                    match node.id.as_str() {
+                        "input" => node.text = Some("seed1".into()),
+                        "button" | "check-box" | "switch" => node.properties.checked = Some(true),
+                        _ => {}
+                    }
+                    node
+                })
+                .collect(),
+        )
+        .expect("valid rebound layout");
+        engine.set_layout(&rebound, (320, 600));
+        assert!(
+            engine.keyboard_visible(),
+            "same-output layout apply must preserve keyboard visibility"
+        );
+        for (y, id, expected_event) in [
+            (72.0, "button", "clicked"),
+            (120.0, "check-box", "toggled"),
+            (168.0, "switch", "toggled"),
+        ] {
+            engine.dispatch_pointer(&pointer(80.0, y, UiPointerAction::Down));
+            engine.dispatch_pointer(&pointer(80.0, y, UiPointerAction::Up));
+            let events = engine.drain_widget_events();
+            let event = events
+                .iter()
+                .find(|event| event.id == id && event.event == expected_event)
+                .unwrap_or_else(|| panic!("expected rebound {id} event: {events:?}"));
+            assert!(
+                !event.checked,
+                "{id} must toggle once from the rebound checked state"
+            );
+            assert!(engine.keyboard_visible());
+        }
+
+        let close_x = 320.0 * 0.875;
+        let close_y = 600.0 - 20.0;
+        engine.dispatch_pointer(&pointer(close_x, close_y, UiPointerAction::Down));
+        engine.dispatch_pointer(&pointer(close_x, close_y, UiPointerAction::Up));
+        assert!(engine
+            .drain_widget_events()
+            .iter()
+            .any(|event| event.event == "keyboard-close"));
+        assert!(!engine.keyboard_visible());
+    }
+
+    #[test]
+    fn default_widgets_route_and_line_edit_focuses_keyboard() {
+        let mut engine = WasmUiEngine::new(320, 320).expect("create keyboard host");
+        let widget = |id: &str, order: u32, element: LayoutElement| LayoutNode {
+            id: id.into(),
+            parent: Some("root".into()),
+            order,
+            element,
+            preferred_width: Some(320.0),
+            preferred_height: Some(48.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 1,
+            text: Some(id.into()),
+            properties: Default::default(),
+        };
+        let layout = LayoutTree::new(vec![
+            LayoutNode::window("root"),
+            widget("button", 0, LayoutElement::Button),
+            widget("check-box", 1, LayoutElement::CheckBox),
+            widget("switch", 2, LayoutElement::Switch),
+            widget("line-edit", 3, LayoutElement::LineEdit),
+        ])
+        .expect("valid default interactive layout");
+        let snapshot = layout.layout((320, 320));
+        for id in ["button", "check-box", "switch", "line-edit"] {
+            let placement = snapshot
+                .placements
+                .iter()
+                .find(|placement| placement.id == id)
+                .expect("widget placement");
+            assert_eq!(
+                placement.pointer_policy,
+                crate::ui_layout::PointerPolicy::Consume,
+                "{id} defaults to consume"
+            );
+        }
+        engine.set_layout(&layout, (320, 320));
+        let pointer = |x: f32, y: f32, action| UiPointerEvent {
+            x,
+            y,
+            action,
+            panel_x: x,
+            panel_y: y,
+            raw_x: x as i32,
+            raw_y: y as i32,
+            display_x: x as u32,
+            display_y: y as u32,
+        };
+
+        for (y, id, expected_event) in [
+            (24.0, "button", "clicked"),
+            (72.0, "check-box", "toggled"),
+            (120.0, "switch", "toggled"),
+        ] {
+            engine.dispatch_pointer(&pointer(160.0, y, UiPointerAction::Down));
+            engine.dispatch_pointer(&pointer(160.0, y, UiPointerAction::Up));
+            let events = engine.drain_widget_events();
+            let event = events
+                .iter()
+                .find(|event| event.id == id && event.event == expected_event)
+                .unwrap_or_else(|| panic!("expected {id} event, got {events:?}"));
+            if matches!(id, "check-box" | "switch") {
+                assert!(event.checked, "{id} toggles on its first tap");
+            }
+        }
+
+        engine.dispatch_pointer(&pointer(160.0, 168.0, UiPointerAction::Down));
+        assert!(
+            engine.keyboard_visible(),
+            "default LineEdit hit must focus and show keyboard"
         );
     }
 

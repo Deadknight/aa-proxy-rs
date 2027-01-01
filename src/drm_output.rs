@@ -213,6 +213,7 @@ fn connector_type_is_hdmi(connector_type: u32) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct UiOverlayLayout {
     pub model: crate::ui_layout::LayoutTree,
+    pub keyboard_visible: bool,
 }
 
 impl UiOverlayLayout {
@@ -224,7 +225,10 @@ impl UiOverlayLayout {
     }
 
     pub(crate) fn from_model(model: crate::ui_layout::LayoutTree) -> Self {
-        Self { model }
+        Self {
+            model,
+            keyboard_visible: false,
+        }
     }
 }
 
@@ -389,11 +393,9 @@ pub(crate) fn overlay_geometry_for_layout(
     let mut interactive_scanout = [empty; 16];
     let snapshot = layout.model.layout((physical_width, physical_height));
     let mut interactive_count = 0;
-    for placement in snapshot
-        .placements
-        .iter()
-        .filter(|placement| placement.interactive)
-    {
+    for placement in snapshot.placements.iter().filter(|placement| {
+        placement.pointer_policy != crate::ui_layout::PointerPolicy::PassThrough
+    }) {
         if interactive_count == interactive.len() {
             break;
         }
@@ -453,6 +455,44 @@ pub(crate) fn overlay_contains_in_scanout(
     overlay_contains_in_scanout_for_layout(output_size, transform, &UiOverlayLayout::empty(), x, y)
 }
 
+pub(crate) fn overlay_pointer_policy_in_scanout_for_layout(
+    output_size: (usize, usize),
+    transform: OutputTransform,
+    layout: &UiOverlayLayout,
+    x: f32,
+    y: f32,
+) -> Option<crate::ui_layout::PointerPolicy> {
+    if x < 0.0 || y < 0.0 || x >= output_size.0 as f32 || y >= output_size.1 as f32 {
+        return None;
+    }
+    let (physical_width, physical_height) = physical_size_for_output(output_size, transform);
+    if layout.keyboard_visible {
+        let keyboard_height = (crate::ui_engine::KEYBOARD_HEIGHT as usize).min(physical_height);
+        let keyboard = map_physical_to_scanout(
+            Rect {
+                left: 0,
+                top: physical_height.saturating_sub(keyboard_height),
+                width: physical_width,
+                height: keyboard_height,
+            },
+            output_size,
+            transform,
+        );
+        if x >= keyboard.left as f32
+            && y >= keyboard.top as f32
+            && x < (keyboard.left + keyboard.width) as f32
+            && y < (keyboard.top + keyboard.height) as f32
+        {
+            return Some(crate::ui_layout::PointerPolicy::Consume);
+        }
+    }
+    let (physical_x, physical_y) = scanout_to_physical(output_size, transform, x, y);
+    layout
+        .model
+        .layout((physical_width, physical_height))
+        .pointer_policy_at(physical_x, physical_y)
+}
+
 pub(crate) fn overlay_contains_in_scanout_for_layout(
     output_size: (usize, usize),
     transform: OutputTransform,
@@ -460,14 +500,7 @@ pub(crate) fn overlay_contains_in_scanout_for_layout(
     x: f32,
     y: f32,
 ) -> bool {
-    let geometry = overlay_geometry_for_layout(output_size, transform, layout);
-    (0..geometry.interactive_count).any(|index| {
-        let region = geometry.interactive_scanout[index];
-        x >= region.left as f32
-            && y >= region.top as f32
-            && x < (region.left + region.width) as f32
-            && y < (region.top + region.height) as f32
-    })
+    overlay_pointer_policy_in_scanout_for_layout(output_size, transform, layout, x, y).is_some()
 }
 
 /// One premultiplied RGBA pixel read from a rendered overlay.
@@ -1885,8 +1918,9 @@ fn render_and_composite_ui(
         if let Some(assets) = assets.as_ref() {
             engine.set_assets(assets);
         }
-        let active_layout = UiOverlayLayout::from_model(layout);
+        let mut active_layout = UiOverlayLayout::from_model(layout);
         engine.set_layout_with_assets(&active_layout.model, physical_size, assets.as_ref());
+        active_layout.keyboard_visible = engine.keyboard_visible();
         if let Ok(mut layouts) = UI_LAYOUTS.lock() {
             layouts.insert(id.to_string(), active_layout);
         }
@@ -2497,6 +2531,27 @@ mod tests {
         assert_eq!(geometry.interactive_count, 0);
         assert!(!overlay_contains_in_scanout_for_layout(
             output, transform, &layout, 10.0, 10.0
+        ));
+    }
+
+    #[cfg(feature = "slint-ui")]
+    #[test]
+    fn visible_keyboard_captures_only_its_bottom_region() {
+        let output = (320, 600);
+        let transform = OutputTransform::new(0);
+        let mut layout = UiOverlayLayout::empty();
+        assert!(!overlay_contains_in_scanout_for_layout(
+            output, transform, &layout, 160.0, 500.0,
+        ));
+        layout.keyboard_visible = true;
+        assert!(!overlay_contains_in_scanout_for_layout(
+            output, transform, &layout, 160.0, 379.0,
+        ));
+        assert!(overlay_contains_in_scanout_for_layout(
+            output, transform, &layout, 160.0, 380.0,
+        ));
+        assert!(overlay_contains_in_scanout_for_layout(
+            output, transform, &layout, 319.0, 599.0,
         ));
     }
 

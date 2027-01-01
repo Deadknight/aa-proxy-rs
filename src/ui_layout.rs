@@ -7,6 +7,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerPolicy {
+    #[default]
+    Consume,
+    PassThrough,
+    Observe,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutElement {
     Window,
@@ -61,6 +69,8 @@ pub struct LayoutProperties {
     pub fill: Option<[u8; 4]>,
     pub stroke: Option<[u8; 4]>,
     pub stroke_width: Option<f32>,
+    /// Native pointer routing. Noninteractive elements always pass through.
+    pub pointer_policy: PointerPolicy,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +90,14 @@ pub struct LayoutNode {
 }
 
 impl LayoutNode {
+    pub fn pointer_policy(&self) -> PointerPolicy {
+        if self.interactive {
+            self.properties.pointer_policy
+        } else {
+            PointerPolicy::PassThrough
+        }
+    }
+
     pub fn window(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -135,6 +153,7 @@ pub struct LayoutPlacement {
     pub element: LayoutElement,
     pub rect: LayoutRect,
     pub interactive: bool,
+    pub pointer_policy: PointerPolicy,
     pub z_index: i32,
     pub text: Option<String>,
     pub properties: LayoutProperties,
@@ -147,14 +166,27 @@ pub struct LayoutSnapshot {
 }
 
 impl LayoutSnapshot {
-    /// Returns the topmost interactive element. `None` means transparent
+    /// Returns the topmost pointer-visible element. `None` means transparent
     /// pass-through to the underlying Android Auto surface.
-    pub fn hit_test(&self, x: f32, y: f32) -> Option<&str> {
+    pub fn hit_test_placement(&self, x: f32, y: f32) -> Option<&LayoutPlacement> {
         self.placements
             .iter()
-            .filter(|placement| placement.interactive && placement.rect.contains(x, y))
+            .filter(|placement| {
+                placement.pointer_policy != PointerPolicy::PassThrough
+                    && placement.rect.contains(x, y)
+            })
             .max_by_key(|placement| placement.z_index)
+    }
+
+    /// Returns the topmost element id eligible for native pointer delivery.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<&str> {
+        self.hit_test_placement(x, y)
             .map(|placement| placement.id.as_str())
+    }
+
+    pub fn pointer_policy_at(&self, x: f32, y: f32) -> Option<PointerPolicy> {
+        self.hit_test_placement(x, y)
+            .map(|placement| placement.pointer_policy)
     }
 }
 
@@ -279,6 +311,7 @@ impl LayoutTree {
             element: node.element,
             rect,
             interactive: node.interactive,
+            pointer_policy: node.pointer_policy(),
             z_index: node.z_index,
             text: node.text.clone(),
             properties: node.properties.clone(),
@@ -571,5 +604,48 @@ mod tests {
         let snapshot = tree.layout((200, 100));
         assert_eq!(snapshot.hit_test(50.0, 50.0), None);
         assert_eq!(snapshot.hit_test(150.0, 50.0), Some("overlay"));
+    }
+
+    #[test]
+    fn pointer_policy_separates_consume_pass_through_and_observe() {
+        let mut row = node("row", "root", 0, LayoutElement::HorizontalBox);
+        row.horizontal_stretch = 1.0;
+        row.vertical_stretch = 1.0;
+        let mut consume = node("consume", "row", 0, LayoutElement::Button);
+        consume.preferred_width = Some(100.0);
+        consume.preferred_height = Some(100.0);
+        consume.interactive = true;
+
+        let mut pass_through = node("pass-through", "row", 1, LayoutElement::Rectangle);
+        pass_through.preferred_width = Some(100.0);
+        pass_through.preferred_height = Some(100.0);
+        pass_through.interactive = true;
+        pass_through.properties.pointer_policy = PointerPolicy::PassThrough;
+
+        let mut observe = node("observe", "row", 2, LayoutElement::TouchArea);
+        observe.preferred_width = Some(100.0);
+        observe.preferred_height = Some(100.0);
+        observe.interactive = true;
+        observe.properties.pointer_policy = PointerPolicy::Observe;
+
+        let tree = LayoutTree::new(vec![
+            LayoutNode::window("root"),
+            row,
+            consume,
+            pass_through,
+            observe,
+        ])
+        .unwrap();
+        let snapshot = tree.layout((300, 100));
+        assert_eq!(
+            snapshot.pointer_policy_at(50.0, 50.0),
+            Some(PointerPolicy::Consume)
+        );
+        assert_eq!(snapshot.pointer_policy_at(150.0, 50.0), None);
+        assert_eq!(
+            snapshot.pointer_policy_at(250.0, 50.0),
+            Some(PointerPolicy::Observe)
+        );
+        assert_eq!(snapshot.hit_test(150.0, 50.0), None);
     }
 }
