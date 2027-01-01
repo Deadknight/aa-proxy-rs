@@ -28,7 +28,7 @@ io-uring = ["dep:tokio-uring"]
 cvi = ["dep:cc"]
 # Optional Slint UI: compiles the generic WASM host in ui/wasm_host.slint and renders
 # guest-owned layouts offscreen with Slint's software renderer. Off by default.
-slint-ui = ["dep:slint", "dep:slint-build"]
+slint-ui = ["dep:slint", "dep:slint-build", "dep:i-slint-core"]
 # Production-gated generic UI bridge. WASM owns the Slint-native layout tree,
 # UI state and event logic; native Slint/DRM/touch integration remains unchanged.
 slint-ui-wasm-state = [
@@ -110,6 +110,7 @@ fontdue = "0.9.4"
 # Optional Slint UI spike, see the `slint-ui` feature. Pinned to 1.13 for Rust 1.85
 # compatibility with the existing Docker/Buildroot toolchains.
 slint = { version = "=1.13.0", default-features = false, features = ["std", "renderer-software", "compat-1-2", "software-renderer-systemfonts"], optional = true }
+i-slint-core = { version = "=1.13.0", default-features = false, features = ["std", "software-renderer-systemfonts"], optional = true }
 
 [patch.crates-io]
 tokio-uring = { git = "https://github.com/manio/tokio-uring", branch = "musl-riscv" }

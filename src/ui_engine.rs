@@ -4,13 +4,17 @@
 //! layout model through Slint's software renderer; DRM/KMS, touch transport,
 //! coordinate transforms, hit testing, and transparent pass-through stay native.
 
+use crate::ui_assets::GuestAssetRegistry;
+use i_slint_core::renderer::RendererSealed;
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
 };
 use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, VecModel};
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 slint::include_modules!();
@@ -178,6 +182,10 @@ pub struct WasmUiEngine {
     pixels: Vec<PremultipliedRgbaColor>,
     frame: RenderedOverlay,
     widget_events: Rc<RefCell<Vec<UiWidgetEvent>>>,
+    loaded_font: Option<PathBuf>,
+    attempted_font: Option<PathBuf>,
+    image_cache: RefCell<HashMap<PathBuf, slint::Image>>,
+    keyboard_targets: RefCell<Vec<(String, crate::ui_layout::LayoutRect, i32)>>,
 }
 
 fn layout_element_name(element: crate::ui_layout::LayoutElement) -> &'static str {
@@ -210,6 +218,26 @@ fn color(value: [u8; 4]) -> slint::Color {
 
 fn sort_render_placements(placements: &mut [crate::ui_layout::LayoutPlacement]) {
     placements.sort_by_key(|placement| placement.z_index);
+}
+const KEYBOARD_HEIGHT: f32 = 220.0;
+
+fn keyboard_key_at(width: u32, height: u32, x: f32, y: f32) -> Option<&'static str> {
+    let top = height as f32 - KEYBOARD_HEIGHT;
+    if width == 0 || height == 0 || x < 0.0 || y < top || x >= width as f32 || y >= height as f32 {
+        return None;
+    }
+    let row_height = KEYBOARD_HEIGHT / 5.0;
+    let row = ((y - top) / row_height).floor() as usize;
+    let (keys, count): (&[&str], usize) = match row {
+        0 => (&["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"], 10),
+        1 => (&["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"], 10),
+        2 => (&["a", "s", "d", "f", "g", "h", "j", "k", "l"], 9),
+        3 => (&["z", "x", "c", "v", "b", "n", "m"], 7),
+        4 => (&["BACKSPACE", " ", "ENTER", "CLOSE"], 4),
+        _ => return None,
+    };
+    let column = ((x / width as f32) * count as f32).floor() as usize;
+    keys.get(column).copied()
 }
 
 impl WasmUiEngine {
@@ -250,12 +278,67 @@ impl WasmUiEngine {
                 pixels: vec![PremultipliedRgbaColor::default(); pixel_count],
             },
             widget_events,
+            loaded_font: None,
+            attempted_font: None,
+            image_cache: RefCell::new(HashMap::new()),
+            keyboard_targets: RefCell::new(Vec::new()),
         })
     }
 
+    /// Register the guest-requested font before rendering and select Arial when
+    /// validation/registration failed. The Slint component always has a built-in
+    /// Arial fallback, so this method cannot panic or leave a stale font family.
+    pub fn set_assets(&mut self, assets: &GuestAssetRegistry) {
+        let requested_family = assets.requested_font_family();
+        let requested_path = assets.font_path();
+        let loaded = match (requested_family, requested_path) {
+            (Some(family), Some(path)) => {
+                if self.attempted_font.as_deref() != Some(path) {
+                    let mut result = None;
+                    self.window.request_redraw();
+                    self.window.draw_if_needed(|renderer| {
+                        result = Some(RendererSealed::register_font_from_path(renderer, path));
+                    });
+                    self.attempted_font = Some(path.to_path_buf());
+                    if result.as_ref().is_some_and(|result| result.is_ok()) {
+                        self.loaded_font = Some(path.to_path_buf());
+                    } else {
+                        self.loaded_font = None;
+                    }
+                }
+                self.loaded_font.is_some().then_some(family)
+            }
+            _ => None,
+        };
+        self.ui
+            .set_requested_font_family(loaded.unwrap_or("Arial").into());
+        self.window.request_redraw();
+    }
+
     pub fn set_layout(&self, layout: &crate::ui_layout::LayoutTree, output: (usize, usize)) {
+        self.set_layout_with_assets(layout, output, None);
+    }
+
+    pub fn set_layout_with_assets(
+        &self,
+        layout: &crate::ui_layout::LayoutTree,
+        output: (usize, usize),
+        assets: Option<&GuestAssetRegistry>,
+    ) {
         let root_id = layout.root().id.as_str();
         let mut placements = layout.layout(output).placements;
+        *self.keyboard_targets.borrow_mut() = placements
+            .iter()
+            .filter(|placement| {
+                matches!(
+                    placement.element,
+                    crate::ui_layout::LayoutElement::LineEdit
+                        | crate::ui_layout::LayoutElement::TextEdit
+                ) && placement.properties.visible.unwrap_or(true)
+                    && placement.properties.enabled.unwrap_or(true)
+            })
+            .map(|placement| (placement.id.clone(), placement.rect, placement.z_index))
+            .collect();
         // Slint paints repeated `for` items in model order. Keep the guest's
         // placement order within each layer, but ensure higher z-index content
         // is painted after lower layers (for example Text over a Rectangle).
@@ -316,6 +399,22 @@ impl WasmUiEngine {
                     .path_commands
                     .unwrap_or_default()
                     .into();
+                item.image = placement
+                    .properties
+                    .image_asset
+                    .as_deref()
+                    .and_then(|asset_id| assets.and_then(|assets| assets.image_path(asset_id)))
+                    .map(|path| {
+                        if let Some(image) = self.image_cache.borrow().get(path) {
+                            return image.clone();
+                        }
+                        let image = slint::Image::load_from_path(path).unwrap_or_default();
+                        self.image_cache
+                            .borrow_mut()
+                            .insert(path.to_path_buf(), image.clone());
+                        image
+                    })
+                    .unwrap_or_default();
                 let default_fill =
                     if placement.element == crate::ui_layout::LayoutElement::Rectangle {
                         [37, 54, 74, 255]
@@ -332,6 +431,47 @@ impl WasmUiEngine {
     }
 
     pub fn dispatch_pointer(&self, event: &UiPointerEvent) {
+        if self.keyboard_visible()
+            && event.x >= 0.0
+            && event.y >= self.frame.height as f32 - KEYBOARD_HEIGHT
+        {
+            if event.action == UiPointerAction::Up {
+                if let Some(key) = keyboard_key_at(self.width, self.frame.height, event.x, event.y)
+                {
+                    let target = self.ui.get_keyboard_target_id().to_string();
+                    let event_name = if key == "CLOSE" {
+                        "keyboard-close"
+                    } else {
+                        "key-input"
+                    };
+                    let text = if key == "CLOSE" {
+                        String::new()
+                    } else {
+                        key.to_string()
+                    };
+                    self.widget_events.borrow_mut().push(UiWidgetEvent {
+                        id: target,
+                        event: event_name.into(),
+                        text,
+                        value: 0.0,
+                        checked: false,
+                    });
+                }
+            }
+            return;
+        }
+        if event.action == UiPointerAction::Down {
+            if let Some((id, _, _)) = self
+                .keyboard_targets
+                .borrow()
+                .iter()
+                .filter(|(_, rect, _)| rect.contains(event.x, event.y))
+                .max_by_key(|(_, _, z_index)| *z_index)
+            {
+                self.ui.set_keyboard_target_id(id.as_str().into());
+                self.ui.set_keyboard_visible(true);
+            }
+        }
         let position = LogicalPosition::new(event.x, event.y);
         let event = match event.action {
             UiPointerAction::Down => WindowEvent::PointerPressed {
@@ -347,8 +487,37 @@ impl WasmUiEngine {
         self.ui.window().dispatch_event(event);
     }
 
+    pub fn keyboard_visible(&self) -> bool {
+        self.ui.get_keyboard_visible()
+    }
+
     pub fn drain_widget_events(&self) -> Vec<UiWidgetEvent> {
-        std::mem::take(&mut *self.widget_events.borrow_mut())
+        let events = std::mem::take(&mut *self.widget_events.borrow_mut());
+        if events.iter().any(|event| event.event == "keyboard-close") {
+            self.ui.set_keyboard_visible(false);
+        }
+        events
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), UiError> {
+        if width == 0 || height == 0 {
+            return Err(UiError::InvalidSize);
+        }
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(UiError::InvalidSize)?;
+        if self.width == width && self.frame.height == height {
+            return Ok(());
+        }
+        self.window.set_size(PhysicalSize::new(width, height));
+        self.width = width;
+        self.pixels = vec![PremultipliedRgbaColor::default(); pixel_count];
+        self.frame = RenderedOverlay {
+            width,
+            height,
+            pixels: vec![PremultipliedRgbaColor::default(); pixel_count],
+        };
+        Ok(())
     }
 
     pub fn render(&mut self) -> &RenderedOverlay {
@@ -507,5 +676,235 @@ mod tests {
             WasmUiEngine::new(100, 0),
             Err(UiError::InvalidSize)
         ));
+    }
+
+    #[test]
+    fn keyboard_overlay_dispatches_input_and_close_events() {
+        let mut engine = WasmUiEngine::new(320, 320).expect("create keyboard host");
+        let line_edit = LayoutNode {
+            id: "input".into(),
+            parent: Some("root".into()),
+            order: 0,
+            element: LayoutElement::LineEdit,
+            preferred_width: Some(240.0),
+            preferred_height: Some(48.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 1,
+            text: Some("seed".into()),
+            properties: Default::default(),
+        };
+        let layout = LayoutTree::new(vec![LayoutNode::window("root"), line_edit])
+            .expect("valid input layout");
+        engine.set_layout(&layout, (320, 320));
+        let pointer = |x: f32, y: f32, action| UiPointerEvent {
+            x,
+            y,
+            action,
+            panel_x: x,
+            panel_y: y,
+            raw_x: x as i32,
+            raw_y: y as i32,
+            display_x: x as u32,
+            display_y: y as u32,
+        };
+
+        engine.dispatch_pointer(&pointer(40.0, 20.0, UiPointerAction::Down));
+        assert!(
+            engine.keyboard_visible(),
+            "input pointer hit must show keyboard"
+        );
+        engine.dispatch_pointer(&pointer(40.0, 20.0, UiPointerAction::Up));
+        engine.render();
+
+        let key_y = 320.0 - 220.0 + 20.0;
+        engine.dispatch_pointer(&pointer(16.0, key_y, UiPointerAction::Down));
+        engine.dispatch_pointer(&pointer(16.0, key_y, UiPointerAction::Up));
+        let events = engine.drain_widget_events();
+        assert!(events.iter().any(|event| {
+            event.id == "input" && event.event == "key-input" && event.text == "1"
+        }));
+        engine.render();
+
+        let close_x = 320.0 * 0.875;
+        let close_y = 320.0 - 20.0;
+        engine.dispatch_pointer(&pointer(close_x, close_y, UiPointerAction::Down));
+        engine.dispatch_pointer(&pointer(close_x, close_y, UiPointerAction::Up));
+        assert!(engine
+            .drain_widget_events()
+            .iter()
+            .any(|event| event.event == "keyboard-close"));
+        assert!(!engine.keyboard_visible());
+    }
+
+    #[test]
+    fn first_render_1280x720_keeps_full_surface_and_event_order() {
+        let mut engine = WasmUiEngine::new(1280, 720).expect("create offscreen Slint host");
+        let widgets = [
+            ("button", LayoutElement::Button),
+            ("check-box", LayoutElement::CheckBox),
+            ("switch", LayoutElement::Switch),
+            ("combo-box", LayoutElement::ComboBox),
+            ("slider", LayoutElement::Slider),
+            ("spin-box", LayoutElement::SpinBox),
+        ];
+        let mut nodes = vec![LayoutNode::window("root")];
+        for (order, (id, element)) in widgets.iter().enumerate() {
+            nodes.push(LayoutNode {
+                id: (*id).into(),
+                parent: Some("root".into()),
+                order: order as u32,
+                element: *element,
+                preferred_width: Some(240.0),
+                preferred_height: Some(96.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 1,
+                text: Some((*id).into()),
+                properties: crate::ui_layout::LayoutProperties::default(),
+            });
+        }
+        let layout = LayoutTree::new(nodes).expect("valid 1280x720 event layout");
+        engine.set_layout(&layout, (1280, 720));
+        let frame = engine.render();
+        assert_eq!((frame.width, frame.height), (1280, 720));
+        assert_eq!(frame.pixels.len(), 1280 * 720);
+
+        let snapshot = layout.layout((1280, 720));
+        assert_eq!(snapshot.root.width, 1280.0);
+        assert_eq!(snapshot.root.height, 720.0);
+        let mut delivered = Vec::new();
+        for (id, _) in widgets {
+            let placement = snapshot
+                .placements
+                .iter()
+                .find(|placement| placement.id == id)
+                .expect("widget placement");
+            let x = placement.rect.left + placement.rect.width * 0.5;
+            let y = placement.rect.top + placement.rect.height * 0.5;
+            assert_eq!(snapshot.hit_test(x, y), Some(id));
+            engine.dispatch_pointer(&UiPointerEvent {
+                x,
+                y,
+                action: UiPointerAction::Down,
+                panel_x: x,
+                panel_y: y,
+                raw_x: x as i32,
+                raw_y: y as i32,
+                display_x: x as u32,
+                display_y: y as u32,
+            });
+            engine.dispatch_pointer(&UiPointerEvent {
+                x,
+                y,
+                action: UiPointerAction::Up,
+                panel_x: x,
+                panel_y: y,
+                raw_x: x as i32,
+                raw_y: y as i32,
+                display_x: x as u32,
+                display_y: y as u32,
+            });
+            delivered.extend(engine.drain_widget_events());
+            let frame = engine.render();
+            assert_eq!((frame.width, frame.height), (1280, 720));
+        }
+        let delivered_ids = delivered
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            delivered_ids,
+            ["button", "check-box", "switch"],
+            "first-render event sequence must preserve reliable widget callbacks"
+        );
+        assert_eq!(
+            delivered
+                .iter()
+                .map(|event| (event.id.as_str(), event.event.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("button", "clicked"),
+                ("check-box", "toggled"),
+                ("switch", "toggled")
+            ]
+        );
+        assert!(
+            delivered
+                .iter()
+                .filter(|event| matches!(event.id.as_str(), "check-box" | "switch"))
+                .all(|event| event.checked),
+            "toggle callbacks must report the post-toggle checked state"
+        );
+    }
+
+    #[test]
+    fn standard_widget_events_keep_overlay_dimensions() {
+        let mut engine = WasmUiEngine::new(320, 180).expect("create offscreen Slint host");
+        let widget = |id: &str, order: u32, element: LayoutElement| LayoutNode {
+            id: id.into(),
+            parent: Some("root".into()),
+            order,
+            element,
+            preferred_width: Some(240.0),
+            preferred_height: Some(48.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 1,
+            text: Some(id.into()),
+            properties: crate::ui_layout::LayoutProperties {
+                minimum: (element == LayoutElement::Slider).then_some(0.0),
+                maximum: (element == LayoutElement::Slider).then_some(100.0),
+                step: (element == LayoutElement::Slider).then_some(1.0),
+                ..Default::default()
+            },
+        };
+        let layout = LayoutTree::new(vec![
+            LayoutNode::window("root"),
+            widget("checkbox", 0, LayoutElement::CheckBox),
+            widget("switch", 1, LayoutElement::Switch),
+            widget("slider", 2, LayoutElement::Slider),
+        ])
+        .expect("valid interactive layout");
+        engine.set_layout(&layout, (320, 180));
+        let snapshot = layout.layout((320, 180));
+        let baseline = {
+            let frame = engine.render();
+            (frame.width, frame.height, frame.pixels.len())
+        };
+
+        for (id, y) in [("checkbox", 24.0), ("switch", 72.0), ("slider", 120.0)] {
+            for action in [UiPointerAction::Down, UiPointerAction::Up] {
+                engine.dispatch_pointer(&UiPointerEvent {
+                    x: 80.0,
+                    y,
+                    action,
+                    panel_x: 80.0,
+                    panel_y: y,
+                    raw_x: 80,
+                    raw_y: y as i32,
+                    display_x: 80,
+                    display_y: y as u32,
+                });
+            }
+            let events = engine.drain_widget_events();
+            let event = events
+                .iter()
+                .find(|event| event.id == id)
+                .unwrap_or_else(|| panic!("expected {id} widget callback: {events:?}"));
+            if matches!(id, "checkbox" | "switch") {
+                assert!(
+                    event.checked,
+                    "{id} toggle must report its post-toggle state"
+                );
+            }
+            assert_eq!(snapshot.root.width, baseline.0 as f32);
+            assert_eq!(snapshot.root.height, baseline.1 as f32);
+            let frame = engine.render();
+            assert_eq!((frame.width, frame.height, frame.pixels.len()), baseline);
+        }
     }
 }

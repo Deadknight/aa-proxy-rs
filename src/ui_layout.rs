@@ -56,6 +56,8 @@ pub struct LayoutProperties {
     pub current_index: Option<i32>,
     pub items: Vec<String>,
     pub path_commands: Option<String>,
+    /// Host-validated guest asset id used by an Image node.
+    pub image_asset: Option<String>,
     pub fill: Option<[u8; 4]>,
     pub stroke: Option<[u8; 4]>,
     pub stroke_width: Option<f32>,

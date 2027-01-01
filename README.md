@@ -318,7 +318,11 @@ ui_only = false          # render the WASM UI without requiring an Android Auto 
 ui_debug_overlay = false # show local touch coordinates/rotations on the WASM UI
 ui_wasm_state = false    # optional WASM UI guest; missing guest disables the overlay
 ui_wasm_guest = ""       # path to a wasm32-wasip2 component when ui_wasm_state=true
-                         # requires --features slint-ui-wasm-state (see below)
+ui_wasm_video_overlay = false # allow the guest to composite into this configured video channel
+ui_wasm_video_overlay_allowlist = [] # optional runtime output ids the guest may select
+ui_wasm_video_overlay_default = "" # optional runtime output id selected before guest choice
+                             # selection never changes the configured DRM video routing
+                             # requires ui_wasm_state=true and --features slint-ui-wasm-state
 
 [[outputs]]
 id = "dsi-1"
@@ -361,10 +365,22 @@ physical anchor or a fixed device-specific surface. If the guest is missing, tra
 submitted a layout, the overlay is disabled and no native UI is substituted. Only interactive guest
 elements consume touches; transparent/noninteractive regions pass through to Android Auto as before.
 `touch_enabled` and `touch_device` are needed for local touch. Other outputs, the head unit video and
-the H.264 text overlay are not changed.
+the H.264 text overlay are not changed. Set `ui_wasm_video_overlay = true` on an output whose `display` is `main`, `cluster`, `auxiliary`,
+or an injected display id. The guest may explicitly select any available runtime output descriptor. `ui_wasm_video_overlay_allowlist`
+restricts the ids it may select and `ui_wasm_video_overlay_default` provides an optional initial
+selection. Selection only controls guest activation; it never redirects the configured DRM output or
+Android Auto channel. Until selection and a valid layout exist, the original H.264 access units pass
+through unchanged. Video composition uses each channel's decoded source dimensions and is default-off.
+Rotation and crop are rejected for video composition because the guest surface is composited in
+source-frame coordinates. The setting can process a channel even when no DRM connector is available;
+external HDMI/AUX scanout remains an independent decoded-frame consumer.
 
 The optional WASM UI bridge is enabled per output with `ui_wasm_state = true`, a `ui_wasm_guest`
-path, and a binary built with `--features slint-ui-wasm-state`. Build the guest component from the sibling prototype directory
+path, and a binary built with `--features slint-ui-wasm-state`. For `ui_wasm_video_overlay`, touch
+events are routed to the selected channel guest only when the output has a mapped input source;
+otherwise the video continues rendering and touch is reported unsupported. Transparent or
+noninteractive guest regions pass through, and existing AUX DRM touch mapping is unchanged. Build
+the guest component from the sibling prototype directory
 `../slint-wasm-test`; the production host reuses the shared `wit/ui-state/world.wit` contract.
 WASM owns the layout tree, UI state, and click/event logic. Each guest receives the runtime output
 list, selects an available output dynamically, and is rebound by the host when outputs change; the
@@ -707,7 +723,8 @@ aa-proxy-rs has two TLS backends for MITM mode. rustls is always built. OpenSSL 
 ### Optional Slint UI overlay (`slint-ui`, off by default)
 
 The `slint-ui` cargo feature is an opt-in generic Slint host for direct HDMI outputs. It compiles
-`ui/wasm_host.slint` and renders guest-owned layouts offscreen with Slint's software renderer into a transparent,
+`ui/wasm_host.slint` with Slint 1.13's built-in `material` widget style and renders guest-owned
+layouts offscreen with Slint's software renderer into a transparent,
 premultiplied RGBA buffer; `crate::drm_output` alpha-composites that buffer over the HDMI output
 video after crop/rotation/scaling and before scanout. Android Auto video, the H.264 text overlay, other outputs and the default build are unchanged unless
 the feature is enabled **and** an output enables `ui_wasm_state`.
@@ -741,7 +758,9 @@ UI are ignored; with a video channel they still go to Android Auto as before. A 
 output whose display has no Android Auto input channel is used for the local UI only.
 
 Build and check it on Linux (Slint 1.13 supports Rust 1.85; the build needs a default system font
-for Slint's glyph embedding, e.g. `fonts-dejavu-core` on Debian/Ubuntu; the Dockerfiles install it):
+for Slint's glyph embedding, e.g. `fonts-dejavu-core` on Debian/Ubuntu; the Dockerfiles install it).
+The build selects a system Arial font automatically on macOS when available because Slint 1.13's
+macOS font database has no SansSerif alias:
 
 ```sh
 cargo check --features slint-ui
@@ -757,6 +776,32 @@ DOCKER_BUILDKIT=1 docker build -f Dockerfile.armv7.binary --target export --outp
 The `ui_engine` module is usable directly from Rust on the same thread (Slint components are not
 `Send`) through `WasmUiEngine`; it renders only a layout submitted by a loaded guest. Without
 `--features slint-ui` none of the Slint crates are compiled and the module does not exist.
+
+### Docker-free macOS cross-build (ARM64 Linux)
+
+On Apple Silicon macOS, `cargo-zigbuild` can produce the same
+`aarch64-unknown-linux-gnu` binary without a Docker daemon. Install the Rust target,
+Zig, and the Cargo frontend once:
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+brew install zig
+cargo install cargo-zigbuild
+```
+
+Build the production binary with the ARM feature set:
+
+```sh
+BUILD_PROFILE=release FAST_RELEASE=true CARGO_BUILD_JOBS=1 \
+cargo zigbuild --release --target aarch64-unknown-linux-gnu \
+  --no-default-features \
+  --features 'wasm-scripting,openssl-backend,slint-ui-wasm-state,openssl/vendored'
+```
+
+The output is `target/aarch64-unknown-linux-gnu/release/aa-proxy-rs`. The
+`openssl/vendored` feature is required because Homebrew's OpenSSL is a macOS library,
+not an AArch64 Linux sysroot; the first build may download `openssl-src`. Ensure the
+Zig glibc baseline is compatible with the target image before deploying.
 
 #### Prototype-only WASM UI-state harness (`../slint-wasm-test`)
 

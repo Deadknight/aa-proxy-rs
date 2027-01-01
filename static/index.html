@@ -583,13 +583,22 @@
                   <span class="di-switch"><input name="ui_wasm_state" type="checkbox" /><span aria-hidden="true"></span></span>
                 </label>
                 <label>WASM guest component <input type="text" name="ui_wasm_guest" placeholder="/data/ui.wasm" /></label>
+                <label class="di-toggle-row">Enable video overlay selection
+                  <span class="di-switch"><input name="ui_wasm_video_overlay" type="checkbox" /><span aria-hidden="true"></span></span>
+                </label>
+                <label>Allowed runtime output ids (comma-separated; empty = any)
+                  <input type="text" name="ui_wasm_video_overlay_allowlist" placeholder="hdmi-1, hdmi-2" />
+                </label>
+                <label>Default runtime output id (optional)
+                  <input type="text" name="ui_wasm_video_overlay_default" placeholder="hdmi-1" />
+                </label>
                 <label class="di-toggle-row">Standalone UI (no Android Auto video channel)
                   <span class="di-switch"><input name="ui_only" type="checkbox" /><span aria-hidden="true"></span></span>
                 </label>
                 <label class="di-toggle-row">Debug touch overlay (standalone only)
                   <span class="di-switch"><input name="ui_debug_overlay" type="checkbox" /><span aria-hidden="true"></span></span>
                 </label>
-                <small class="di-section-help">HDMI outputs only. Missing or failed guests disable the overlay without a native fallback. Requires a build with the slint-ui-wasm-state feature and applies after reconnect.</small>
+                <small class="di-section-help">HDMI outputs only. Missing or failed guests disable the overlay without a native fallback. Video selection never reroutes the configured Android Auto channel. Requires a build with the slint-ui-wasm-state feature and applies after reconnect.</small>
               </fieldset>
               <p class="di-editor-error" id="di-output-editor-error" role="alert" hidden></p>
               <div class="di-editor-footer">

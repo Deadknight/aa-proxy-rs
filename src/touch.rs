@@ -4,11 +4,11 @@
 use crate::drm_output::{source_rect, unscaled_copy_window, OutputTransform};
 use crate::mitm::protos::{touch_event, InputMessageId, InputReport, PointerAction, TouchEvent};
 use crate::mitm::{Packet, ENCRYPTED, FRAME_TYPE_FIRST, FRAME_TYPE_LAST};
-use crate::overlay::ActiveOutput;
+use crate::overlay::{self, ActiveOutput};
 use evdev::{Device, EventType};
 use protobuf::Message;
 use simplelog::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex};
@@ -70,6 +70,8 @@ struct TouchTransform {
     /// Shared output transform from video orientation into panel orientation.
     output_transform: OutputTransform,
     screen_size: (usize, usize),
+    source_crop: crate::drm_output::Rect,
+    scaling: bool,
     ui_layout: crate::drm_output::UiOverlayLayout,
     x: Axis,
     y: Axis,
@@ -78,8 +80,9 @@ struct TouchTransform {
 impl TouchTransform {
     fn new(output: &ActiveOutput) -> Self {
         let profile = &output.profile;
+        let crop = profile.crop(output.margins);
         let shown = source_rect(
-            profile.crop(output.margins).as_ref(),
+            crop.as_ref(),
             output.video_size,
             output.screen_size,
             profile.rotation,
@@ -114,6 +117,13 @@ impl TouchTransform {
             rotation,
             output_transform,
             screen_size: output.screen_size,
+            source_crop: source_rect(
+                crop.as_ref(),
+                output.video_size,
+                output.screen_size,
+                profile.rotation,
+            ),
+            scaling: profile.scaling,
             ui_layout: crate::drm_output::UiOverlayLayout::empty(),
             x: axis(
                 shown.left,
@@ -165,6 +175,338 @@ impl TouchTransform {
         let y = panel_y.clamp(0.0, 1.0) * height.saturating_sub(1) as f32;
         (x, y)
     }
+
+    /// Maps a physical touchscreen position into source-frame coordinates for the per-channel
+    /// video guest, using the inverse of the shared output transform.
+    fn map_to_video_overlay(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (panel_x, panel_y) = self.map_to_panel(x, y);
+        let (panel_width, panel_height) = self.screen_size;
+        let panel = (panel_x.round() as usize, panel_y.round() as usize);
+        let crop = self.source_crop;
+        let (rotated_width, rotated_height) = self.output_transform.rotated_size(crop);
+        let source = if self.scaling {
+            self.output_transform
+                .panel_to_source(panel, (panel_width, panel_height), crop)
+        } else {
+            let (source_x, target_x, copy_width, source_y, target_y, copy_height) =
+                unscaled_copy_window(rotated_width, rotated_height, panel_width, panel_height);
+            if panel.0 < target_x
+                || panel.0 >= target_x + copy_width
+                || panel.1 < target_y
+                || panel.1 >= target_y + copy_height
+            {
+                return None;
+            }
+            let rotated = (panel.0 - target_x + source_x, panel.1 - target_y + source_y);
+            self.output_transform.rotated_to_source(rotated, crop)
+        };
+        Some((source.0 as f32, source.1 as f32))
+    }
+}
+
+/// Maps an absolute HU/DHU pointer report into the source-frame coordinates used by a
+/// per-channel WASM video overlay.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HuInputTransform {
+    output_transform: OutputTransform,
+    screen_size: (usize, usize),
+    source_crop: crate::drm_output::Rect,
+    scaling: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HuOverlayPosition {
+    video: (f32, f32),
+    panel: (f32, f32),
+}
+
+impl HuInputTransform {
+    pub(crate) fn new(output: &ActiveOutput) -> Self {
+        let profile = &output.profile;
+        let output_transform = OutputTransform::new(profile.rotation);
+        let crop = profile.crop(output.margins);
+        Self {
+            output_transform,
+            screen_size: output.screen_size,
+            source_crop: source_rect(
+                crop.as_ref(),
+                output.video_size,
+                output.screen_size,
+                profile.rotation,
+            ),
+            scaling: profile.scaling,
+        }
+    }
+
+    fn map(&self, x: u32, y: u32, input_size: (u32, u32)) -> Option<HuOverlayPosition> {
+        let (input_width, input_height) = input_size;
+        if input_width < 2
+            || input_height < 2
+            || x >= input_width
+            || y >= input_height
+            || self.screen_size.0 == 0
+            || self.screen_size.1 == 0
+        {
+            return None;
+        }
+        // HU input coordinates are in the displayed panel's coordinate space. Convert the
+        // normalized panel position through the shared inverse transform; applying
+        // `video_to_panel` here would rotate the coordinates twice for non-zero output rotation.
+        let panel = (
+            x as f32 / (input_width - 1) as f32 * self.screen_size.0.saturating_sub(1) as f32,
+            y as f32 / (input_height - 1) as f32 * self.screen_size.1.saturating_sub(1) as f32,
+        );
+        let panel_pixel = (panel.0.round() as usize, panel.1.round() as usize);
+        let (rotated_width, rotated_height) = self.output_transform.rotated_size(self.source_crop);
+        let source = if self.scaling {
+            self.output_transform
+                .panel_to_source(panel_pixel, self.screen_size, self.source_crop)
+        } else {
+            let (source_x, target_x, copy_width, source_y, target_y, copy_height) =
+                unscaled_copy_window(
+                    rotated_width,
+                    rotated_height,
+                    self.screen_size.0,
+                    self.screen_size.1,
+                );
+            if panel_pixel.0 < target_x
+                || panel_pixel.0 >= target_x + copy_width
+                || panel_pixel.1 < target_y
+                || panel_pixel.1 >= target_y + copy_height
+            {
+                return None;
+            }
+            self.output_transform.rotated_to_source(
+                (
+                    panel_pixel.0 - target_x + source_x,
+                    panel_pixel.1 - target_y + source_y,
+                ),
+                self.source_crop,
+            )
+        };
+        Some(HuOverlayPosition {
+            video: (source.0 as f32, source.1 as f32),
+            panel,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HuInputRoute {
+    pub(crate) video_channel: u8,
+    pub(crate) input_size: (u32, u32),
+    pub(crate) transform: HuInputTransform,
+}
+
+/// Routes absolute HU/DHU touch or absolute-touchpad reports to a selected WASM video overlay.
+///
+/// The report remains owned by the normal forwarding path. Only a pointer report whose DOWN
+/// lands on an interactive overlay region is queued; later MOVE/UP packets stay with that
+/// overlay gesture even if the pointer leaves it. Relative input is deliberately unsupported.
+#[cfg(feature = "slint-ui-wasm-state")]
+pub(crate) fn route_hu_input_to_wasm_overlay(
+    pkt: &Packet,
+    routes: &HashMap<u8, HuInputRoute>,
+    active: &mut HashMap<u8, bool>,
+    last_position: &mut HashMap<u8, HuOverlayPosition>,
+    warned: &mut HashSet<u8>,
+) {
+    let message_id = (InputMessageId::INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes();
+    if !pkt.payload.starts_with(&message_id) {
+        return;
+    }
+    let Some(route) = routes.get(&pkt.channel) else {
+        return;
+    };
+    let Ok(report) = InputReport::parse_from_bytes(&pkt.payload[2..]) else {
+        if warned.insert(pkt.channel) {
+            warn!(
+                "{} HU input channel {:#04x} has an unusable INPUT_REPORT; WASM video overlay input disabled",
+                NAME, pkt.channel
+            );
+        }
+        return;
+    };
+    let Some(pointer) = report
+        .touch_event
+        .as_ref()
+        .or(report.touchpad_event.as_ref())
+    else {
+        if warned.insert(pkt.channel) {
+            warn!(
+                "{} HU input channel {:#04x} has no absolute touch/touchpad pointer source; \
+                 relative/mouse deltas are not mapped to WASM video overlays",
+                NAME, pkt.channel
+            );
+        }
+        return;
+    };
+    let action = match pointer.action() {
+        PointerAction::ACTION_DOWN => crate::ui_engine::UiPointerAction::Down,
+        PointerAction::ACTION_MOVED => crate::ui_engine::UiPointerAction::Move,
+        PointerAction::ACTION_UP => crate::ui_engine::UiPointerAction::Up,
+        _ => {
+            if warned.insert(pkt.channel) {
+                warn!(
+                    "{} HU input channel {:#04x} uses unsupported multi-pointer action {:?}; \
+                     WASM video overlay input disabled for that report source",
+                    NAME,
+                    pkt.channel,
+                    pointer.action()
+                );
+            }
+            return;
+        }
+    };
+    let pointer_index = pointer.action_index() as usize;
+    let pointer_data = pointer.pointer_data.get(pointer_index);
+    let mapped = pointer_data.and_then(|pointer_data| {
+        route
+            .transform
+            .map(pointer_data.x(), pointer_data.y(), route.input_size)
+    });
+    match action {
+        crate::ui_engine::UiPointerAction::Down => {
+            let Some(position) = mapped else {
+                if warned.insert(pkt.channel) {
+                    warn!(
+                        "{} HU input channel {:#04x} has no mapped DOWN pointer at action_index={}; \
+                         WASM video overlay input disabled for that report source",
+                        NAME, pkt.channel, pointer_index
+                    );
+                }
+                active.remove(&pkt.channel);
+                last_position.remove(&pkt.channel);
+                return;
+            };
+            let target = overlay::wasm_video_overlay_touch_target(
+                route.video_channel,
+                position.video.0,
+                position.video.1,
+            );
+            let hit = target.is_some();
+            if matches!(
+                action,
+                crate::ui_engine::UiPointerAction::Down | crate::ui_engine::UiPointerAction::Up
+            ) {
+                if let Some((id, rect)) = target.as_ref() {
+                    debug!(
+                        "{} HU pointer input={:#04x} video={:#04x} action={:?} raw=({}, {}) panel=({:.1},{:.1}) source=({:.1},{:.1}) target={} rect=({:.1},{:.1},{:.1},{:.1})",
+                        NAME,
+                        pkt.channel,
+                        route.video_channel,
+                        action,
+                        pointer_data.map(|pointer| pointer.x()).unwrap_or_default(),
+                        pointer_data.map(|pointer| pointer.y()).unwrap_or_default(),
+                        position.panel.0,
+                        position.panel.1,
+                        position.video.0,
+                        position.video.1,
+                        id,
+                        rect.left,
+                        rect.top,
+                        rect.width,
+                        rect.height
+                    );
+                } else {
+                    debug!(
+                        "{} HU pointer input={:#04x} video={:#04x} action={:?} raw=({}, {}) panel=({:.1},{:.1}) source=({:.1},{:.1}) target=<pass-through>",
+                        NAME,
+                        pkt.channel,
+                        route.video_channel,
+                        action,
+                        pointer_data.map(|pointer| pointer.x()).unwrap_or_default(),
+                        pointer_data.map(|pointer| pointer.y()).unwrap_or_default(),
+                        position.panel.0,
+                        position.panel.1,
+                        position.video.0,
+                        position.video.1
+                    );
+                }
+            }
+            active.insert(pkt.channel, hit);
+            if hit {
+                last_position.insert(pkt.channel, position);
+                let (raw_x, raw_y) = pointer_data
+                    .map(|pointer_data| {
+                        (
+                            pointer_data.x().min(i32::MAX as u32) as i32,
+                            pointer_data.y().min(i32::MAX as u32) as i32,
+                        )
+                    })
+                    .unwrap_or((
+                        position.panel.0.round() as i32,
+                        position.panel.1.round() as i32,
+                    ));
+                overlay::queue_wasm_video_pointer(
+                    route.video_channel,
+                    crate::ui_engine::UiPointerEvent {
+                        x: position.video.0,
+                        y: position.video.1,
+                        action,
+                        panel_x: position.panel.0,
+                        panel_y: position.panel.1,
+                        raw_x,
+                        raw_y,
+                        display_x: position.video.0.round().max(0.0) as u32,
+                        display_y: position.video.1.round().max(0.0) as u32,
+                    },
+                );
+            }
+        }
+        crate::ui_engine::UiPointerAction::Move | crate::ui_engine::UiPointerAction::Up => {
+            if !active.get(&pkt.channel).copied().unwrap_or(false) {
+                if action == crate::ui_engine::UiPointerAction::Up {
+                    active.remove(&pkt.channel);
+                    last_position.remove(&pkt.channel);
+                }
+                return;
+            }
+            let position = mapped.or_else(|| last_position.get(&pkt.channel).copied());
+            if let Some(position) = position {
+                last_position.insert(pkt.channel, position);
+                let (raw_x, raw_y) = pointer_data
+                    .map(|pointer_data| {
+                        (
+                            pointer_data.x().min(i32::MAX as u32) as i32,
+                            pointer_data.y().min(i32::MAX as u32) as i32,
+                        )
+                    })
+                    .unwrap_or((
+                        position.panel.0.round() as i32,
+                        position.panel.1.round() as i32,
+                    ));
+                overlay::queue_wasm_video_pointer(
+                    route.video_channel,
+                    crate::ui_engine::UiPointerEvent {
+                        x: position.video.0,
+                        y: position.video.1,
+                        action,
+                        panel_x: position.panel.0,
+                        panel_y: position.panel.1,
+                        raw_x,
+                        raw_y,
+                        display_x: position.video.0.round().max(0.0) as u32,
+                        display_y: position.video.1.round().max(0.0) as u32,
+                    },
+                );
+            }
+            if action == crate::ui_engine::UiPointerAction::Up {
+                active.remove(&pkt.channel);
+                last_position.remove(&pkt.channel);
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "slint-ui-wasm-state"))]
+pub(crate) fn route_hu_input_to_wasm_overlay(
+    _pkt: &Packet,
+    _routes: &HashMap<u8, HuInputRoute>,
+    _active: &mut HashMap<u8, bool>,
+    _last_position: &mut HashMap<u8, HuOverlayPosition>,
+    _warned: &mut HashSet<u8>,
+) {
 }
 
 /// Where a touch gesture is sent.
@@ -173,6 +515,7 @@ enum TouchTarget {
     #[default]
     Phone,
     Overlay,
+    VideoOverlay(u8),
 }
 
 /// Routes a whole touch gesture (down to up) either to the local Slint UI or to the phone. The
@@ -185,9 +528,20 @@ struct TouchRouting {
 
 impl TouchRouting {
     fn route(&mut self, action: PointerAction, in_overlay: bool) -> TouchTarget {
+        self.route_target(action, in_overlay, None)
+    }
+
+    fn route_target(
+        &mut self,
+        action: PointerAction,
+        in_overlay: bool,
+        video_overlay: Option<(u8, bool)>,
+    ) -> TouchTarget {
         match action {
             PointerAction::ACTION_DOWN => {
-                let target = if in_overlay {
+                let target = if let Some((channel, true)) = video_overlay {
+                    TouchTarget::VideoOverlay(channel)
+                } else if in_overlay {
                     TouchTarget::Overlay
                 } else {
                     TouchTarget::Phone
@@ -199,6 +553,15 @@ impl TouchRouting {
             _ => self.active.unwrap_or(TouchTarget::Phone),
         }
     }
+}
+
+fn mapped_video_overlay_channel(
+    video_channel: Option<u8>,
+    input_channel: Option<u8>,
+    configured: bool,
+    touch_enabled: bool,
+) -> Option<u8> {
+    (configured && touch_enabled && input_channel.is_some()).then_some(video_channel?)
 }
 
 fn normalize(value: i32, (minimum, maximum): (i32, i32)) -> f32 {
@@ -354,7 +717,22 @@ pub(crate) fn spawn_for_session(
         let local_ui = crate::drm_output::ui_enabled_for(&profile.id);
         #[cfg(not(feature = "slint-ui"))]
         let local_ui = false;
-        if channel.is_none() && !local_ui {
+        let video_overlay = mapped_video_overlay_channel(
+            output.channel,
+            channel,
+            profile.ui_wasm_video_overlay,
+            output
+                .channel
+                .is_some_and(overlay::wasm_video_overlay_touch_enabled),
+        );
+        if profile.ui_wasm_video_overlay && video_overlay.is_none() {
+            warn!(
+                "{} output {}: WASM video overlay touch unsupported for display {:?}; \
+                 no mapped input source/channel is available",
+                NAME, profile.id, profile.display
+            );
+        }
+        if channel.is_none() && !local_ui && video_overlay.is_none() {
             warn!(
                 "{} output {}: display {:?} is not an injected one with an input source",
                 NAME, profile.id, profile.display
@@ -374,8 +752,8 @@ pub(crate) fn spawn_for_session(
                 continue;
             }
         };
-        match (channel, local_ui) {
-            (Some(channel), true) => info!(
+        match (channel, local_ui, video_overlay) {
+            (Some(channel), true, None) => info!(
                 "{} output {}: sending the touches of {} ({}) to channel <b>{:#04x}</> and the local Slint UI",
                 NAME,
                 profile.id,
@@ -383,7 +761,7 @@ pub(crate) fn spawn_for_session(
                 device.name().unwrap_or("unknown"),
                 channel
             ),
-            (Some(channel), false) => info!(
+            (Some(channel), false, None) => info!(
                 "{} output {}: sending the touches of {} ({}) to channel <b>{:#04x}</>",
                 NAME,
                 profile.id,
@@ -391,24 +769,61 @@ pub(crate) fn spawn_for_session(
                 device.name().unwrap_or("unknown"),
                 channel
             ),
-            (None, true) => info!(
+            (None, true, None) => info!(
                 "{} output {}: sending the touches of {} ({}) to the local Slint UI only",
                 NAME,
                 profile.id,
                 profile.touch_device.display(),
                 device.name().unwrap_or("unknown"),
             ),
-            (None, false) => unreachable!(),
+            (Some(channel), false, Some(video_channel)) => info!(
+                "{} output {}: sending the touches of {} ({}) to channel <b>{:#04x}</> \
+                 and WASM video overlay channel <b>{:#04x}</>",
+                NAME,
+                profile.id,
+                profile.touch_device.display(),
+                device.name().unwrap_or("unknown"),
+                channel,
+                video_channel
+            ),
+            (Some(channel), true, Some(video_channel)) => info!(
+                "{} output {}: sending the touches of {} ({}) to channel <b>{:#04x}</>, \
+                 local Slint UI, and WASM video overlay channel <b>{:#04x}</>",
+                NAME,
+                profile.id,
+                profile.touch_device.display(),
+                device.name().unwrap_or("unknown"),
+                channel,
+                video_channel
+            ),
+            (None, true, Some(video_channel)) => info!(
+                "{} output {}: sending the touches of {} ({}) to local Slint UI and \
+                 WASM video overlay channel <b>{:#04x}</>",
+                NAME,
+                profile.id,
+                profile.touch_device.display(),
+                device.name().unwrap_or("unknown"),
+                video_channel
+            ),
+            (None, false, Some(_)) | (None, false, None) => unreachable!(),
         }
         let id = profile.id.clone();
         let transform = TouchTransform::new(output);
         let tx = tx.clone();
         let clock = clock.clone();
-        let reader =
-            move || match run_device(&device, channel, &id, transform, &tx, &clock, local_ui) {
-                Ok(()) => debug!("{} output {}: reader stopped", NAME, id),
-                Err(err) => warn!("{} output {}: reader stopped: {}", NAME, id, err),
-            };
+        let reader = move || match run_device(
+            &device,
+            channel,
+            &id,
+            transform,
+            &tx,
+            &clock,
+            local_ui,
+            video_overlay,
+        ) {
+            Ok(()) => debug!("{} output {}: reader stopped", NAME, id),
+            Err(err) => warn!("{} output {}: reader stopped: {}", NAME, id, err),
+        };
         // A thread of its own: a blocking task would delay the shutdown of the runtime.
         if let Err(err) = std::thread::Builder::new()
             .name("touch".to_string())
@@ -430,12 +845,14 @@ fn run_device(
     tx: &Sender<Packet>,
     clock: &TouchClock,
     local_ui: bool,
+    video_overlay: Option<u8>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let range_x = axis_range(device, ABS_MT_POSITION_X, ABS_X)?;
     let range_y = axis_range(device, ABS_MT_POSITION_Y, ABS_Y)?;
     let mut state = TouchState::default();
     let mut routing = TouchRouting::default();
     let mut last_ui_move: Option<(bool, i32, i32)> = None;
+    let mut last_video_position: Option<(f32, f32)> = None;
     while !tx.is_closed() {
         let Some((event_type, code, value)) = read_event(device.as_raw_fd())? else {
             continue;
@@ -446,7 +863,10 @@ fn run_device(
         let normalized_x = normalize(sample.x, range_x);
         let normalized_y = normalize(sample.y, range_y);
         let position = transform.map(normalized_x, normalized_y);
-        let ui_position = local_ui.then(|| transform.map_to_panel(normalized_x, normalized_y));
+        let panel_position = (local_ui || video_overlay.is_some())
+            .then(|| transform.map_to_panel(normalized_x, normalized_y));
+        let video_position =
+            video_overlay.and_then(|_| transform.map_to_video_overlay(normalized_x, normalized_y));
         #[cfg(feature = "slint-ui")]
         let ui_layout = crate::drm_output::ui_layout_for(output_id);
         #[cfg(not(feature = "slint-ui"))]
@@ -458,34 +878,42 @@ fn run_device(
                 &ui_layout,
             )
         });
-        let overlay_position = ui_position.zip(geometry).map(|((x, y), geometry)| {
+        let overlay_position = panel_position.zip(geometry).map(|((x, y), geometry)| {
             (
                 x - geometry.scanout_origin.0 as f32,
                 y - geometry.scanout_origin.1 as f32,
             )
         });
-        let send_to_ui = match ui_position {
-            Some((x, y)) => {
-                routing.route(
-                    sample.action,
-                    crate::drm_output::overlay_contains_in_scanout_for_layout(
-                        transform.screen_size,
-                        transform.output_transform,
-                        &ui_layout,
-                        x,
-                        y,
-                    ),
-                ) == TouchTarget::Overlay
-            }
-            None => false,
-        };
+        let local_hit = panel_position
+            .filter(|_| local_ui)
+            .map(|(x, y)| {
+                crate::drm_output::overlay_contains_in_scanout_for_layout(
+                    transform.screen_size,
+                    transform.output_transform,
+                    &ui_layout,
+                    x,
+                    y,
+                )
+            })
+            .unwrap_or(false);
+        let video_hit = video_position
+            .filter(|_| video_overlay.is_some())
+            .map(|(x, y)| overlay::wasm_video_overlay_touch_hit(video_overlay.unwrap(), x, y))
+            .unwrap_or(false);
+        let target = routing.route_target(
+            sample.action,
+            local_hit,
+            video_overlay.map(|channel| (channel, video_hit)),
+        );
+        let send_to_ui = target == TouchTarget::Overlay;
+        let send_to_video = matches!(target, TouchTarget::VideoOverlay(_));
         if local_ui {
             let is_move = sample.action == PointerAction::ACTION_MOVED;
             let move_key =
                 overlay_position.map(|(x, y)| (send_to_ui, x.round() as i32, y.round() as i32));
             let should_log = !is_move || move_key != last_ui_move;
             if should_log {
-                let (panel_x, panel_y) = ui_position.unwrap_or((f32::NAN, f32::NAN));
+                let (panel_x, panel_y) = panel_position.unwrap_or((f32::NAN, f32::NAN));
                 let (overlay_x, overlay_y) = overlay_position.unwrap_or((f32::NAN, f32::NAN));
                 debug!(
                     "{} output {} local UI {:?} accepted={} panel=({panel_x:.1}, {panel_y:.1}) \
@@ -503,7 +931,7 @@ fn run_device(
         if send_to_ui {
             #[cfg(feature = "slint-ui")]
             if let (Some((panel_x, panel_y)), Some((overlay_x, overlay_y))) =
-                (ui_position, overlay_position)
+                (panel_position, overlay_position)
             {
                 let action = match sample.action {
                     PointerAction::ACTION_DOWN => crate::ui_engine::UiPointerAction::Down,
@@ -530,6 +958,39 @@ fn run_device(
                         display_y: position.1,
                     },
                 );
+            }
+            continue;
+        }
+        if send_to_video {
+            if let TouchTarget::VideoOverlay(video_channel) = target {
+                if let Some((video_x, video_y)) = video_position.or(last_video_position) {
+                    last_video_position = Some((video_x, video_y));
+                    #[cfg(feature = "slint-ui-wasm-state")]
+                    if let Some((panel_x, panel_y)) = panel_position {
+                        let action = match sample.action {
+                            PointerAction::ACTION_DOWN => crate::ui_engine::UiPointerAction::Down,
+                            PointerAction::ACTION_MOVED => crate::ui_engine::UiPointerAction::Move,
+                            _ => crate::ui_engine::UiPointerAction::Up,
+                        };
+                        overlay::queue_wasm_video_pointer(
+                            video_channel,
+                            crate::ui_engine::UiPointerEvent {
+                                x: video_x,
+                                y: video_y,
+                                action,
+                                panel_x,
+                                panel_y,
+                                raw_x: sample.x,
+                                raw_y: sample.y,
+                                display_x: position.0,
+                                display_y: position.1,
+                            },
+                        );
+                    }
+                }
+                if sample.action == PointerAction::ACTION_UP {
+                    last_video_position = None;
+                }
             }
             continue;
         }
@@ -889,6 +1350,187 @@ mod tests {
         assert_eq!(routing.route(DOWN, true), TouchTarget::Overlay);
         assert_eq!(routing.route(UP, true), TouchTarget::Overlay);
         assert_eq!(routing.route(MOVED, true), TouchTarget::Phone);
+    }
+
+    #[test]
+    fn video_overlay_mapping_uses_inverse_output_transform() {
+        let profile = DrmOutputProfile {
+            rotation: 90,
+            touch_rotation: 0,
+            ..DrmOutputProfile::default()
+        };
+        let transform = TouchTransform::new(&output(profile, (1080, 1920)));
+        assert_eq!(transform.map_to_video_overlay(0.0, 0.0), Some((0.0, 0.0)));
+        assert_eq!(
+            transform.map_to_video_overlay(1.0, 1.0),
+            Some((1919.0, 1079.0))
+        );
+    }
+
+    #[test]
+    fn hu_input_mapping_uses_inverse_output_transform() {
+        let profile = DrmOutputProfile {
+            rotation: 90,
+            scaling: true,
+            ..DrmOutputProfile::default()
+        };
+        let transform = HuInputTransform::new(&output(profile, (1080, 1920)));
+        let top_left = transform.map(0, 0, (1080, 1920)).unwrap();
+        let bottom_right = transform.map(1079, 1919, (1080, 1920)).unwrap();
+        assert_eq!(top_left.video, (0.0, 1079.0));
+        assert_eq!(bottom_right.video, (1919.0, 0.0));
+    }
+
+    #[test]
+    fn main_hu_coordinates_hit_guest_controls_in_source_space() {
+        use crate::ui_layout::{LayoutElement, LayoutNode, LayoutTree};
+
+        let mut main = output(DrmOutputProfile::default(), (1280, 720));
+        main.video_size = (800, 480);
+        let transform = HuInputTransform::new(&main);
+        let map = |x, y| transform.map(x, y, (1280, 720)).unwrap().video;
+
+        let layout = LayoutTree::new(vec![
+            LayoutNode::window("root"),
+            LayoutNode {
+                id: "row".into(),
+                parent: Some("root".into()),
+                order: 0,
+                element: LayoutElement::HorizontalBox,
+                preferred_width: None,
+                preferred_height: Some(48.0),
+                horizontal_stretch: 1.0,
+                vertical_stretch: 0.0,
+                interactive: false,
+                z_index: 0,
+                text: None,
+                properties: Default::default(),
+            },
+            LayoutNode {
+                id: "spacer".into(),
+                parent: Some("row".into()),
+                order: 0,
+                element: LayoutElement::Stretch,
+                preferred_width: Some(560.0),
+                preferred_height: Some(48.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: false,
+                z_index: 0,
+                text: None,
+                properties: Default::default(),
+            },
+            LayoutNode {
+                id: "button".into(),
+                parent: Some("row".into()),
+                order: 1,
+                element: LayoutElement::Button,
+                preferred_width: Some(80.0),
+                preferred_height: Some(48.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 1,
+                text: Some("Button".into()),
+                properties: Default::default(),
+            },
+            LayoutNode {
+                id: "check-box".into(),
+                parent: Some("row".into()),
+                order: 2,
+                element: LayoutElement::CheckBox,
+                preferred_width: Some(80.0),
+                preferred_height: Some(48.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 1,
+                text: Some("CheckBox".into()),
+                properties: Default::default(),
+            },
+        ])
+        .unwrap();
+        let snapshot = layout.layout((800, 480));
+        let button = map(936, 60);
+        let checkbox = map(1096, 60);
+        assert_eq!(snapshot.hit_test(button.0, button.1), Some("button"));
+        assert_eq!(snapshot.hit_test(checkbox.0, checkbox.1), Some("check-box"));
+    }
+
+    #[test]
+    fn hu_input_mapping_rejects_unscaled_letterbox_regions() {
+        let profile = DrmOutputProfile {
+            scaling: false,
+            ..DrmOutputProfile::default()
+        };
+        let transform = HuInputTransform::new(&output(profile, (2560, 1440)));
+        assert_eq!(transform.map(0, 720, (2560, 1440)), None);
+        assert_eq!(
+            transform.map(1280, 720, (2560, 1440)).unwrap().video,
+            (960.0, 540.0)
+        );
+    }
+
+    #[test]
+    fn video_overlay_target_captures_gesture_and_unsupported_touch_stays_phone() {
+        let mut routing = TouchRouting::default();
+        assert_eq!(
+            routing.route_target(DOWN, false, Some((0x22, true))),
+            TouchTarget::VideoOverlay(0x22)
+        );
+        assert_eq!(
+            routing.route_target(MOVED, false, Some((0x22, false))),
+            TouchTarget::VideoOverlay(0x22)
+        );
+        assert_eq!(
+            routing.route_target(UP, false, Some((0x22, false))),
+            TouchTarget::VideoOverlay(0x22)
+        );
+        assert_eq!(
+            routing.route_target(DOWN, false, Some((0x22, false))),
+            TouchTarget::Phone
+        );
+        assert_eq!(routing.route_target(DOWN, false, None), TouchTarget::Phone);
+    }
+
+    #[test]
+    fn main_video_overlay_requires_a_mapped_input_source() {
+        assert_eq!(
+            mapped_video_overlay_channel(Some(0x22), None, true, true),
+            None
+        );
+        assert_eq!(
+            mapped_video_overlay_channel(Some(0x22), Some(0x42), true, true),
+            Some(0x22)
+        );
+        assert_eq!(
+            mapped_video_overlay_channel(Some(0x22), Some(0x42), true, false),
+            None
+        );
+
+        let mut routing = TouchRouting::default();
+        assert_eq!(
+            routing.route_target(DOWN, false, None),
+            TouchTarget::Phone,
+            "an unmapped main H264 touch must stay with Android Auto"
+        );
+    }
+
+    #[test]
+    fn mapped_aux_touch_stays_on_the_phone_when_video_overlay_misses() {
+        assert_eq!(
+            mapped_video_overlay_channel(Some(0x22), Some(0x42), false, true),
+            None
+        );
+        let mut routing = TouchRouting::default();
+        assert_eq!(
+            routing.route_target(DOWN, false, Some((0x22, false))),
+            TouchTarget::Phone
+        );
+        assert_eq!(
+            routing.route_target(UP, false, Some((0x22, false))),
+            TouchTarget::Phone
+        );
     }
 
     const DOWN: PointerAction = PointerAction::ACTION_DOWN;

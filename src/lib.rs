@@ -58,6 +58,8 @@ pub mod ssl_openssl;
 pub mod ssl_rustls;
 pub mod touch;
 #[cfg(feature = "slint-ui")]
+pub mod ui_assets;
+#[cfg(feature = "slint-ui")]
 pub mod ui_engine;
 pub mod ui_layout;
 #[cfg(feature = "slint-ui-wasm-state")]

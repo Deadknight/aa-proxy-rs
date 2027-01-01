@@ -27,6 +27,7 @@ export struct WasmLayoutItem {
     current-index: int,
     model: [string],
     path-commands: string,
+    image: image,
     fill: color,
     stroke: color,
     stroke-width: length,
@@ -40,6 +41,16 @@ component WasmComboBox inherits ComboBox {}
 export component WasmHost inherits Window {
     callback widget-event(id: string, event: string, text: string, value: float, checked: bool);
     background: transparent;
+    // The keyboard is opt-in and only enabled by the native host after a
+    // LineEdit/TextEdit pointer hit. It remains outside the guest layout tree.
+    in property <bool> keyboard-visible: false;
+    in property <string> keyboard-target-id: "";
+    in property <[string]> keyboard-numbers: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+    in property <[string]> keyboard-row-q: ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"];
+    in property <[string]> keyboard-row-a: ["a", "s", "d", "f", "g", "h", "j", "k", "l"];
+    in property <[string]> keyboard-row-z: ["z", "x", "c", "v", "b", "n", "m"];
+    in property <string> requested-font-family: "Arial";
+    default-font-family: root.requested-font-family;
     in property <[WasmLayoutItem]> items;
 
     for item in root.items: Rectangle {
@@ -135,6 +146,7 @@ export component WasmHost inherits Window {
         if item.kind == "Image": Image {
             width: parent.width;
             height: parent.height;
+            source: item.image;
         }
 
         if item.kind == "TouchArea": toucharea := TouchArea {
@@ -156,5 +168,67 @@ export component WasmHost inherits Window {
 
         // Slint 1.13's software renderer does not support Path items.
         // Path nodes remain protocol-visible but are intentionally transparent.
+    }
+
+    if root.keyboard-visible: Rectangle {
+        x: 0px;
+        y: root.height - 220px;
+        width: root.width;
+        height: 220px;
+        background: #20242b;
+        z: 1000;
+
+        VerticalBox {
+            padding: 4px;
+            spacing: 2px;
+
+            HorizontalBox {
+                spacing: 2px;
+                for key in root.keyboard-numbers: Button {
+                    text: key;
+                    clicked => { root.widget-event(root.keyboard-target-id, "key-input", key, 0, false); }
+                }
+            }
+            HorizontalBox {
+                spacing: 2px;
+                for key in root.keyboard-row-q: Button {
+                    text: key;
+                    clicked => { root.widget-event(root.keyboard-target-id, "key-input", key, 0, false); }
+                }
+            }
+            HorizontalBox {
+                spacing: 2px;
+                for key in root.keyboard-row-a: Button {
+                    text: key;
+                    clicked => { root.widget-event(root.keyboard-target-id, "key-input", key, 0, false); }
+                }
+            }
+            HorizontalBox {
+                spacing: 2px;
+                for key in root.keyboard-row-z: Button {
+                    text: key;
+                    clicked => { root.widget-event(root.keyboard-target-id, "key-input", key, 0, false); }
+                }
+            }
+            HorizontalBox {
+                spacing: 2px;
+                Button {
+                    text: "Backspace";
+                    clicked => { root.widget-event(root.keyboard-target-id, "key-input", "BACKSPACE", 0, false); }
+                }
+                Button {
+                    text: "Space";
+                    clicked => { root.widget-event(root.keyboard-target-id, "key-input", " ", 0, false); }
+                }
+                Button {
+                    text: "Enter";
+                    clicked => { root.widget-event(root.keyboard-target-id, "key-input", "ENTER", 0, false); }
+                }
+                Button {
+                    text: "Close";
+                    clicked => { root.widget-event(root.keyboard-target-id, "keyboard-close", "", 0, false); }
+                }
+            }
+        }
     }
 }

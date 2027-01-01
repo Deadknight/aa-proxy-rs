@@ -29,6 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(feature = "slint-ui-wasm-state")]
+use std::{cell::RefCell, collections::HashMap as StdHashMap};
 
 // ============================================================================
 // EASY-TO-ADJUST OVERLAY CONFIGURATION CONSTANTS
@@ -797,6 +799,10 @@ fn channel_has_overlay(channel: u8) -> bool {
         .unwrap_or(false)
 }
 
+fn channel_needs_processing(channel: u8) -> bool {
+    channel_has_overlay(channel) || wasm_video_overlay_configured(channel)
+}
+
 /// Returns true if the channel currently decodes with a hardware decoder (V4L2 M2M or CVI).
 fn channel_uses_hw_decoder(channel: u8) -> bool {
     VIDEO_DECODERS
@@ -1106,9 +1112,189 @@ static VIDEO_ENCODERS: LazyLock<Mutex<HashMap<u8, ChannelEncoderState>>> =
 /// Number of media messages currently in flight inside the 2-thread background pipeline.
 static PIPELINE_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-// ============================================================================
-// MULTI-CORE BACKGROUND PIPELINE (Core 2: `ovl-h264-dec`, Core 3: `ovl-h264-enc`)
-// ============================================================================
+#[cfg(feature = "slint-ui-wasm-state")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WasmVideoOverlayTarget {
+    id: String,
+    kind: String,
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+#[derive(Clone, Debug)]
+struct WasmVideoOverlayConfig {
+    guest_path: PathBuf,
+    target: WasmVideoOverlayTarget,
+    allowlist: Vec<String>,
+    default_output: Option<String>,
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+static WASM_VIDEO_OVERLAY_CONFIGS: LazyLock<Mutex<HashMap<u8, WasmVideoOverlayConfig>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(feature = "slint-ui-wasm-state")]
+struct WasmVideoOverlayState {
+    guest_path: PathBuf,
+    target: WasmVideoOverlayTarget,
+    allowlist: Vec<String>,
+    default_output: Option<String>,
+    router: Arc<Mutex<crate::ui_wasm::UiOutputRouter>>,
+    script: crate::ui_wasm::WasmUiStateScript,
+    engine: crate::ui_engine::WasmUiEngine,
+    tick: u32,
+    widget_events_disabled: bool,
+    first_render_diagnostics_logged: bool,
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+thread_local! {
+    static WASM_VIDEO_OVERLAYS: RefCell<StdHashMap<u8, WasmVideoOverlayState>> =
+        RefCell::new(StdHashMap::new());
+}
+#[cfg(feature = "slint-ui-wasm-state")]
+#[derive(Clone)]
+struct WasmVideoOverlayLayout {
+    layout: crate::drm_output::UiOverlayLayout,
+    size: (usize, usize),
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+static WASM_VIDEO_OVERLAY_LAYOUTS: LazyLock<Mutex<HashMap<u8, WasmVideoOverlayLayout>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(feature = "slint-ui-wasm-state")]
+static WASM_VIDEO_OVERLAY_INPUT: LazyLock<
+    Mutex<HashMap<u8, VecDeque<crate::ui_engine::UiPointerEvent>>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Configures an opt-in per-channel WASM video overlay. No state is created until the first
+/// decoded frame, and an unbound guest must explicitly select the target runtime output.
+#[cfg(feature = "slint-ui-wasm-state")]
+fn configure_wasm_video_overlay(
+    channel: u8,
+    guest_path: &Path,
+    target: WasmVideoOverlayTarget,
+    allowlist: Vec<String>,
+    default_output: Option<String>,
+) {
+    if guest_path.as_os_str().is_empty() {
+        return;
+    }
+    if let Ok(mut configs) = WASM_VIDEO_OVERLAY_CONFIGS.lock() {
+        configs.insert(
+            channel,
+            WasmVideoOverlayConfig {
+                guest_path: guest_path.to_path_buf(),
+                target,
+                allowlist,
+                default_output,
+            },
+        );
+    }
+}
+
+#[cfg(not(feature = "slint-ui-wasm-state"))]
+fn configure_wasm_video_overlay(
+    _channel: u8,
+    _guest_path: &Path,
+    _target: (),
+    _allowlist: Vec<String>,
+    _default_output: Option<String>,
+) {
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+fn clear_wasm_video_overlays() {
+    if let Ok(mut configs) = WASM_VIDEO_OVERLAY_CONFIGS.lock() {
+        configs.clear();
+    }
+    if let Ok(mut layouts) = WASM_VIDEO_OVERLAY_LAYOUTS.lock() {
+        layouts.clear();
+    }
+    if let Ok(mut input) = WASM_VIDEO_OVERLAY_INPUT.lock() {
+        input.clear();
+    }
+}
+
+#[cfg(not(feature = "slint-ui-wasm-state"))]
+fn clear_wasm_video_overlays() {}
+
+/// Returns whether this channel has an explicitly configured WASM video overlay.
+fn wasm_video_overlay_configured(channel: u8) -> bool {
+    #[cfg(feature = "slint-ui-wasm-state")]
+    {
+        return WASM_VIDEO_OVERLAY_CONFIGS
+            .lock()
+            .map(|configs| configs.contains_key(&channel))
+            .unwrap_or(false);
+    }
+    #[cfg(not(feature = "slint-ui-wasm-state"))]
+    {
+        let _ = channel;
+        false
+    }
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+pub(crate) fn wasm_video_overlay_touch_enabled(channel: u8) -> bool {
+    wasm_video_overlay_configured(channel)
+}
+
+#[cfg(not(feature = "slint-ui-wasm-state"))]
+pub(crate) fn wasm_video_overlay_touch_enabled(_channel: u8) -> bool {
+    false
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+pub(crate) fn wasm_video_overlay_touch_target(
+    channel: u8,
+    x: f32,
+    y: f32,
+) -> Option<(String, crate::ui_layout::LayoutRect)> {
+    WASM_VIDEO_OVERLAY_LAYOUTS
+        .lock()
+        .ok()
+        .and_then(|layouts| layouts.get(&channel).cloned())
+        .and_then(|entry| {
+            let snapshot = entry.layout.model.layout(entry.size);
+            let id = snapshot.hit_test(x, y)?;
+            let placement = snapshot
+                .placements
+                .iter()
+                .find(|placement| placement.id == id)?;
+            Some((placement.id.clone(), placement.rect))
+        })
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+pub(crate) fn wasm_video_overlay_touch_hit(channel: u8, x: f32, y: f32) -> bool {
+    wasm_video_overlay_touch_target(channel, x, y).is_some()
+}
+
+#[cfg(not(feature = "slint-ui-wasm-state"))]
+pub(crate) fn wasm_video_overlay_touch_target(
+    _channel: u8,
+    _x: f32,
+    _y: f32,
+) -> Option<(String, crate::ui_layout::LayoutRect)> {
+    None
+}
+
+#[cfg(not(feature = "slint-ui-wasm-state"))]
+pub(crate) fn wasm_video_overlay_touch_hit(_channel: u8, _x: f32, _y: f32) -> bool {
+    false
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+pub(crate) fn queue_wasm_video_pointer(channel: u8, event: crate::ui_engine::UiPointerEvent) {
+    const MAX_QUEUED_VIDEO_POINTERS: usize = 256;
+    if let Ok(mut input) = WASM_VIDEO_OVERLAY_INPUT.lock() {
+        let events = input.entry(channel).or_default();
+        if events.len() >= MAX_QUEUED_VIDEO_POINTERS {
+            events.pop_front();
+        }
+        events.push_back(event);
+    }
+}
 
 struct Stage1Job {
     channel: u8,
@@ -1403,7 +1589,7 @@ fn stage2_encoder_worker_loop(stage2: &'static WorkerQueue<Stage2Job>) {
                         crate::drm_output::submit_frame(channel, yuv);
                     }
                 };
-                if channel_has_overlay(channel) {
+                if channel_needs_processing(channel) {
                     show(&yuv);
                     let (cfg, lines) = get_cached_overlay_config_and_lines_for_channel(channel);
                     let (out_msgs, _) = encode_decoded_video_frame(
@@ -1536,6 +1722,7 @@ pub fn register_video_channels_from_sdr(
 
     if !enabled {
         set_overlay_font_path(Path::new(""));
+        clear_wasm_video_overlays();
         set_overlay_json_font_path("");
         // Drop any state left over from a previous (enabled) session.
         if let (Ok(mut g), Ok(mut d), Ok(mut e)) = (
@@ -1678,13 +1865,48 @@ fn output_display_matches(
     }
 }
 
+#[cfg(feature = "slint-ui-wasm-state")]
+fn wasm_video_overlay_target(output_id: &str, display_type: DisplayType) -> WasmVideoOverlayTarget {
+    let kind = match display_type {
+        DisplayType::DISPLAY_TYPE_MAIN => "main",
+        DisplayType::DISPLAY_TYPE_CLUSTER => "cluster",
+        DisplayType::DISPLAY_TYPE_AUXILIARY => "auxiliary",
+    };
+    WasmVideoOverlayTarget {
+        id: output_id.to_string(),
+        kind: kind.to_string(),
+    }
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+fn wasm_video_runtime_output(
+    target: &WasmVideoOverlayTarget,
+    channel: u8,
+    width: usize,
+    height: usize,
+) -> crate::ui_wasm::RuntimeOutput {
+    crate::ui_wasm::RuntimeOutput {
+        id: target.id.clone(),
+        kind: target.kind.clone(),
+        channel: Some(channel),
+        width: width as u32,
+        height: height as u32,
+        video_width: width as u32,
+        video_height: height as u32,
+        rotation: 0,
+        touch_rotation: 0,
+        touch_enabled: false,
+        available: true,
+    }
+}
+
 /// Finds the video channel of the display `selector` and its configuration. An injected display is
 /// preferred to one of the car.
 fn output_channel<'a>(
     sdr: &'a ServiceDiscoveryResponse,
     selector: &str,
     injected_display_ids: &HashMap<u8, String>,
-) -> Option<(u8, Option<&'a VideoConfiguration>)> {
+) -> Option<(u8, Option<&'a VideoConfiguration>, DisplayType)> {
     sdr.services
         .iter()
         .filter_map(|svc| {
@@ -1693,11 +1915,19 @@ fn output_channel<'a>(
             let is_video = sink.available_type() == MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP
                 || !sink.video_configs.is_empty();
             let injected_id = injected_display_ids.get(&ch);
-            (is_video && output_display_matches(selector, sink.display_type(), injected_id))
-                .then(|| (injected_id.is_none(), ch, sink.video_configs.first()))
+            (is_video && output_display_matches(selector, sink.display_type(), injected_id)).then(
+                || {
+                    (
+                        injected_id.is_none(),
+                        ch,
+                        sink.video_configs.first(),
+                        sink.display_type(),
+                    )
+                },
+            )
         })
-        .min_by_key(|(of_the_car, _, _)| *of_the_car)
-        .map(|(_, ch, config)| (ch, config))
+        .min_by_key(|(of_the_car, _, _, _)| *of_the_car)
+        .map(|(_, ch, config, display_type)| (ch, config, display_type))
 }
 
 /// Starts the DRM/KMS outputs as another consumer of the decoded video. Must be called after
@@ -1710,6 +1940,7 @@ pub fn register_drm_outputs_from_sdr(
 ) -> Vec<ActiveOutput> {
     use crate::config::OverlayHwAccel;
 
+    clear_wasm_video_overlays();
     let mut outputs = Vec::new();
     let mut configs = Vec::new();
     let profiles =
@@ -1718,10 +1949,10 @@ pub fn register_drm_outputs_from_sdr(
             Vec::new()
         });
     for profile in profiles {
-        let (channel, video) = if profile.ui_only {
-            (None, None)
+        let (channel, video, display_type) = if profile.ui_only {
+            (None, None, None)
         } else {
-            let Some((channel, video)) =
+            let Some((channel, video, display_type)) =
                 output_channel(sdr, &profile.display, injected_display_ids)
             else {
                 warn!(
@@ -1730,7 +1961,7 @@ pub fn register_drm_outputs_from_sdr(
                 );
                 continue;
             };
-            (Some(channel), video)
+            (Some(channel), video, Some(display_type))
         };
         let margins = video.map_or((0, 0), |video| {
             (
@@ -1743,11 +1974,56 @@ pub fn register_drm_outputs_from_sdr(
                 video.codec_resolution()
             }),
         );
+        let display_kind = display_type
+            .map(|display_type| match display_type {
+                DisplayType::DISPLAY_TYPE_MAIN => "main",
+                DisplayType::DISPLAY_TYPE_CLUSTER => "cluster",
+                DisplayType::DISPLAY_TYPE_AUXILIARY => "auxiliary",
+            })
+            .unwrap_or_else(
+                || match profile.display.trim().to_ascii_lowercase().as_str() {
+                    "" | "main" => "main",
+                    "cluster" => "cluster",
+                    "aux" | "auxiliary" => "auxiliary",
+                    _ => profile.display.as_str(),
+                },
+            )
+            .to_string();
+        if profile.ui_wasm_video_overlay && profile.ui_wasm_state {
+            if let Some(channel) = channel {
+                #[cfg(feature = "slint-ui-wasm-state")]
+                configure_wasm_video_overlay(
+                    channel,
+                    &profile.ui_wasm_guest,
+                    wasm_video_overlay_target(
+                        &profile.id,
+                        display_type.expect("video output has a display type"),
+                    ),
+                    profile.ui_wasm_video_overlay_allowlist.clone(),
+                    profile.ui_wasm_video_overlay_default.clone(),
+                );
+                #[cfg(not(feature = "slint-ui-wasm-state"))]
+                configure_wasm_video_overlay(
+                    channel,
+                    &profile.ui_wasm_guest,
+                    (),
+                    profile.ui_wasm_video_overlay_allowlist.clone(),
+                    profile.ui_wasm_video_overlay_default.clone(),
+                );
+            }
+        }
         configs.push(crate::drm_output::OutputConfig {
             id: profile.id.clone(),
             path: profile.device.clone(),
             connector: profile.connector.clone(),
             channel,
+            display_kind,
+            video_size: if profile.ui_only {
+                (0, 0)
+            } else {
+                (width as usize, height as usize)
+            },
+            touch_enabled: profile.touch_enabled && !profile.touch_device.as_os_str().is_empty(),
             rotation: profile.rotation,
             scaling: profile.scaling,
             crop: profile.crop(margins),
@@ -1755,6 +2031,7 @@ pub fn register_drm_outputs_from_sdr(
             ui_debug_overlay: profile.ui_debug_overlay,
             ui_wasm_state: profile.ui_wasm_state,
             ui_wasm_guest: profile.ui_wasm_guest.clone(),
+            ui_wasm_video_overlay: profile.ui_wasm_video_overlay,
             touch_rotation: profile.touch_rotation,
         });
         outputs.push(ActiveOutput {
@@ -1782,9 +2059,6 @@ pub fn register_drm_outputs_from_sdr(
             })
         })
         .collect();
-    if outputs.is_empty() {
-        return outputs;
-    }
 
     if !SESSION_ENABLED.load(Ordering::Acquire) {
         // The overlay is off, so the decoder has not been selected yet.
@@ -1803,7 +2077,13 @@ pub fn register_drm_outputs_from_sdr(
                 .flatten();
         }
     }
-    let video_channels: Vec<u8> = outputs.iter().filter_map(|output| output.channel).collect();
+    let mut video_channels: Vec<u8> = outputs.iter().filter_map(|output| output.channel).collect();
+    #[cfg(feature = "slint-ui-wasm-state")]
+    if let Ok(configs) = WASM_VIDEO_OVERLAY_CONFIGS.lock() {
+        video_channels.extend(configs.keys().copied());
+    }
+    video_channels.sort_unstable();
+    video_channels.dedup();
     if video_channels.is_empty() {
         return outputs;
     }
@@ -2379,6 +2659,361 @@ fn decode_video_access_unit(channel: u8, h264_au: &[u8]) -> Option<(YuvFrame, Du
     Some((decoded, dec_dur, incoming_has_idr))
 }
 
+#[cfg(feature = "slint-ui-wasm-state")]
+fn update_wasm_video_runtime_output(
+    outputs: &mut [crate::ui_wasm::RuntimeOutput],
+    target: &WasmVideoOverlayTarget,
+    channel: u8,
+    frame_size: (usize, usize),
+) -> bool {
+    let Some(output) = outputs
+        .iter_mut()
+        .find(|output| output.id == target.id && output.channel == Some(channel))
+    else {
+        return false;
+    };
+    output.width = frame_size.0 as u32;
+    output.height = frame_size.1 as u32;
+    output.video_width = frame_size.0 as u32;
+    output.video_height = frame_size.1 as u32;
+    true
+}
+#[cfg(feature = "slint-ui-wasm-state")]
+fn ensure_wasm_video_runtime_output(
+    outputs: &mut Vec<crate::ui_wasm::RuntimeOutput>,
+    target: &WasmVideoOverlayTarget,
+    channel: u8,
+    frame_size: (usize, usize),
+) -> bool {
+    if update_wasm_video_runtime_output(outputs, target, channel, frame_size) {
+        return false;
+    }
+
+    // A video overlay may run without a matching DRM output. Expose the decoded
+    // channel as a runtime output so the guest still gets the real frame size
+    // instead of falling back to its prototype defaults.
+    outputs.retain(|output| output.id != target.id);
+    outputs.push(wasm_video_runtime_output(
+        target,
+        channel,
+        frame_size.0,
+        frame_size.1,
+    ));
+    true
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+fn render_wasm_video_overlay(channel: u8, frame: &mut YuvFrame) -> bool {
+    let Some(config) = WASM_VIDEO_OVERLAY_CONFIGS
+        .lock()
+        .ok()
+        .and_then(|configs| configs.get(&channel).cloned())
+    else {
+        return false;
+    };
+
+    WASM_VIDEO_OVERLAYS.with(|states| {
+        let mut states = states.borrow_mut();
+        let needs_new = states
+            .get(&channel)
+            .map(|state| {
+                state.guest_path != config.guest_path
+                    || state.target != config.target
+                    || state.allowlist != config.allowlist
+                    || state.default_output != config.default_output
+            })
+            .unwrap_or(true);
+        if needs_new {
+            // Video guests are independent composition targets. Their binding state must not
+            // share the DRM-output router: a guest running for hdmi-1 must never be able to
+            // explain, resize, or consume the main video guest's layout and pointer state.
+            let router = Arc::new(Mutex::new(crate::ui_wasm::UiOutputRouter::default()));
+            let guest_id = format!("video-overlay-{channel:02x}");
+            let default_output = config
+                .default_output
+                .as_deref()
+                .filter(|output| *output == config.target.id.as_str())
+                .or(Some(config.target.id.as_str()));
+            let script = match crate::ui_wasm::WasmUiStateScript::load_with_router_policy(
+                &config.guest_path,
+                router.clone(),
+                guest_id,
+                // A video guest is bound to the configured target only; the global allowlist is
+                // for DRM-output guests and must not let this guest cross into another target.
+                Some(std::slice::from_ref(&config.target.id)),
+                default_output,
+            ) {
+                Ok(script) => script,
+                Err(err) => {
+                    warn!(
+                        "overlay: failed to load {} video WASM guest {}: {:#}",
+                        config.target.kind,
+                        config.guest_path.display(),
+                        err
+                    );
+                    if let Ok(mut router) = router.lock() {
+                        router.remove_guest(&format!("video-overlay-{channel:02x}"));
+                    }
+                    states.remove(&channel);
+                    return false;
+                }
+            };
+            let engine = match crate::ui_engine::WasmUiEngine::new(
+                frame.width as u32,
+                frame.height as u32,
+            ) {
+                Ok(engine) => engine,
+                Err(err) => {
+                    warn!(
+                        "overlay: failed to create {} video WASM renderer for ch {:#04x}: {}",
+                        config.target.kind, channel, err
+                    );
+                    if let Ok(mut router) = router.lock() {
+                        router.remove_guest(&format!("video-overlay-{channel:02x}"));
+                    }
+                    states.remove(&channel);
+                    return false;
+                }
+            };
+            states.insert(
+                channel,
+                WasmVideoOverlayState {
+                    guest_path: config.guest_path,
+                    target: config.target.clone(),
+                    allowlist: config.allowlist.clone(),
+                    default_output: config.default_output.clone(),
+                    router,
+                    script,
+                    engine,
+                    tick: 0,
+                    widget_events_disabled: false,
+                    first_render_diagnostics_logged: false,
+                },
+            );
+        }
+
+        let Some(state) = states.get_mut(&channel) else {
+            return false;
+        };
+        if state
+            .engine
+            .resize(frame.width as u32, frame.height as u32)
+            .is_err()
+        {
+            if let Ok(mut layouts) = WASM_VIDEO_OVERLAY_LAYOUTS.lock() {
+                layouts.remove(&channel);
+            }
+            return false;
+        }
+        // A video-overlay guest sees only its own target descriptor. This keeps decoded
+        // source-frame geometry (e.g. main-wasm 800x480) separate from a concurrent DRM scanout
+        // descriptor (e.g. hdmi-1 400x1280 with rotation 270).
+        let mut outputs = Vec::new();
+        let descriptor_synthesized = ensure_wasm_video_runtime_output(
+            &mut outputs,
+            &config.target,
+            channel,
+            (frame.width, frame.height),
+        );
+        if descriptor_synthesized {
+            info!(
+                "overlay: synthesized WASM runtime descriptor target={} kind={} channel={:#04x} frame={}x{}",
+                config.target.id, config.target.kind, channel, frame.width, frame.height
+            );
+        }
+        state.script.set_runtime_outputs(outputs);
+        if let Err(err) = state.script.on_tick(state.tick) {
+            warn!(
+                "overlay: {} video WASM guest failed on ch {:#04x}: {:#}",
+                config.target.kind, channel, err
+            );
+            let router = state.router.clone();
+            drop(state);
+            states.remove(&channel);
+            if let Ok(mut router) = router.lock() {
+                router.remove_guest(&format!("video-overlay-{channel:02x}"));
+            }
+            if let Ok(mut layouts) = WASM_VIDEO_OVERLAY_LAYOUTS.lock() {
+                layouts.remove(&channel);
+            }
+            return false;
+        }
+        state.tick = state.tick.wrapping_add(1);
+        let bound_descriptor = state
+            .router
+            .lock()
+            .ok()
+            .and_then(|router| {
+                router
+                    .bound_output_descriptor(&format!("video-overlay-{channel:02x}"))
+                    .cloned()
+            });
+        if state.script.bound_output().is_none() {
+            if let Ok(mut layouts) = WASM_VIDEO_OVERLAY_LAYOUTS.lock() {
+                layouts.remove(&channel);
+            }
+            return false;
+        }
+        if bound_descriptor
+            .as_ref()
+            .is_some_and(|output| {
+                output.width as usize != frame.width || output.height as usize != frame.height
+            })
+        {
+            warn!(
+                "overlay: WASM dimension mismatch target={} profile={} channel={:#04x} frame={}x{} descriptor={:?}",
+                config.target.id,
+                config.target.kind,
+                channel,
+                frame.width,
+                frame.height,
+                bound_descriptor
+            );
+        }
+        let events = WASM_VIDEO_OVERLAY_INPUT
+            .lock()
+            .ok()
+            .and_then(|mut input| input.remove(&channel))
+            .unwrap_or_default();
+        for event in events {
+            debug!(
+                "overlay: WASM pointer target={} channel={:#04x} action={:?} source=({:.1},{:.1}) panel=({:.1},{:.1}) raw=({}, {})",
+                config.target.id,
+                channel,
+                event.action,
+                event.x,
+                event.y,
+                event.panel_x,
+                event.panel_y,
+                event.raw_x,
+                event.raw_y
+            );
+            if let Err(err) = state.script.on_pointer(&event) {
+                warn!(
+                    "overlay: {} video WASM pointer handler failed on ch {:#04x}: {:#}",
+                    config.target.kind, channel, err
+                );
+                let router = state.router.clone();
+                drop(state);
+                states.remove(&channel);
+                if let Ok(mut router) = router.lock() {
+                    router.remove_guest(&format!("video-overlay-{channel:02x}"));
+                }
+                if let Ok(mut layouts) = WASM_VIDEO_OVERLAY_LAYOUTS.lock() {
+                    layouts.remove(&channel);
+                }
+                return false;
+            }
+            state.engine.dispatch_pointer(&event);
+            for widget_event in state.engine.drain_widget_events() {
+                debug!(
+                    "overlay: WASM widget-event target={} channel={:#04x} id={} event={} value={} checked={}",
+                    config.target.id,
+                    channel,
+                    widget_event.id,
+                    widget_event.event,
+                    widget_event.value,
+                    widget_event.checked
+                );
+                if state.widget_events_disabled {
+                    continue;
+                }
+                if let Err(err) = state.script.on_widget_event(&widget_event) {
+                    warn!(
+                        "overlay: {} video WASM widget handler failed on ch {:#04x}; disabling widget callbacks while retaining the overlay: {:#}",
+                        config.target.kind, channel, err
+                    );
+                    state.widget_events_disabled = true;
+                }
+            }
+        }
+        // Apply the guest's final post-event tree, not the pre-input snapshot. A Slint
+        // widget callback can replace properties/text and must be visible in this frame;
+        // applying before dispatch leaves the engine with stale widget state until the next
+        // decoded video frame.
+        let Some(layout) = state.script.state().layout else {
+            if let Ok(mut layouts) = WASM_VIDEO_OVERLAY_LAYOUTS.lock() {
+                layouts.remove(&channel);
+            }
+            return false;
+        };
+        let layout_snapshot = layout.layout((frame.width, frame.height));
+        let gallery_rect = layout_snapshot
+            .placements
+            .iter()
+            .find(|placement| placement.id == "gallery")
+            .map(|placement| placement.rect);
+        let assets = state.script.asset_registry();
+        state.engine.set_assets(&assets);
+        state
+            .engine
+            .set_layout_with_assets(&layout, (frame.width, frame.height), Some(&assets));
+        if let Ok(mut layouts) = WASM_VIDEO_OVERLAY_LAYOUTS.lock() {
+            layouts.insert(
+                channel,
+                WasmVideoOverlayLayout {
+                    layout: crate::drm_output::UiOverlayLayout::from_model(layout),
+                    size: (frame.width, frame.height),
+                },
+            );
+        }
+        let rendered = state.engine.render();
+        let rendered_width = rendered.width as usize;
+        let alpha_stats = composite_premultiplied_rgba_into_i420(
+            frame,
+            rendered_width,
+            rendered.height as usize,
+            |x, y| {
+                let pixel = rendered.pixels[y * rendered_width + x];
+                [pixel.red, pixel.green, pixel.blue, pixel.alpha]
+            },
+        );
+        if !state.first_render_diagnostics_logged {
+            if layout_snapshot.root.width != frame.width as f32
+                || layout_snapshot.root.height != frame.height as f32
+            {
+                warn!(
+                    "overlay: WASM layout root mismatch target={} frame={}x{} root={:?}",
+                    config.target.id, frame.width, frame.height, layout_snapshot.root
+                );
+            }
+            if let Some(gallery) = gallery_rect {
+                let expected_width = frame.width as f32 * 0.5;
+                if (gallery.width - expected_width).abs() > 1.0 {
+                    warn!(
+                        "overlay: WASM gallery geometry mismatch target={} frame_width={} gallery_width={} gallery_left={}",
+                        config.target.id, frame.width, gallery.width, gallery.left
+                    );
+                }
+            }
+            info!(
+                "overlay: WASM first-render target={} profile={} channel={:#04x} frame={}x{} descriptor={:?} synthesized={} bound={} guest-root={:?} gallery={:?} rendered={}x{} alpha_pixels={} alpha_bounds={:?}",
+                config.target.id,
+                config.target.kind,
+                channel,
+                frame.width,
+                frame.height,
+                bound_descriptor,
+                descriptor_synthesized,
+                state.script.bound_output().as_deref().unwrap_or("<none>"),
+                layout_snapshot.root,
+                gallery_rect,
+                rendered.width,
+                rendered.height,
+                alpha_stats.pixels,
+                alpha_stats.bounds
+            );
+            state.first_render_diagnostics_logged = true;
+        }
+        true
+    })
+}
+
+#[cfg(not(feature = "slint-ui-wasm-state"))]
+fn render_wasm_video_overlay(_channel: u8, _frame: &mut YuvFrame) -> bool {
+    false
+}
+
 /// Draws the overlay box onto `yuv` and encodes (or fast-skips) the frame using [`VIDEO_ENCODERS`].
 #[allow(clippy::too_many_arguments)]
 fn encode_decoded_video_frame(
@@ -2393,6 +3028,14 @@ fn encode_decoded_video_frame(
     has_newer_frame_in_queue: bool,
     fallback_frame_data: Vec<u8>,
 ) -> (Vec<Vec<u8>>, bool) {
+    let wasm_active = render_wasm_video_overlay(channel, &mut yuv);
+    if wasm_active && !channel_has_overlay(channel) {
+        if let Ok(mut encoders) = VIDEO_ENCODERS.lock() {
+            encoders
+                .entry(channel)
+                .or_insert_with(|| ChannelEncoderState::new(DisplayType::DISPLAY_TYPE_MAIN));
+        }
+    }
     let mut map = match VIDEO_ENCODERS.lock() {
         Ok(guard) => guard,
         Err(_) => return (vec![fallback_frame_data], false),
@@ -2653,7 +3296,7 @@ pub fn process_video_data_frame_with_config(
     };
 
     crate::drm_output::submit_frame(channel, &yuv);
-    if !channel_has_overlay(channel) {
+    if !channel_needs_processing(channel) {
         return (vec![frame_data], false);
     }
 
@@ -3493,6 +4136,93 @@ fn rgb_to_BT601_yuv(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
 fn blend_channel(dst: u8, src: u8, alpha_255: u32) -> u8 {
     let inv = 255 - alpha_255;
     (((dst as u32) * inv + (src as u32) * alpha_255 + 127) / 255) as u8
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CompositorAlphaStats {
+    pixels: usize,
+    bounds: Option<(usize, usize, usize, usize)>,
+}
+
+/// Composites premultiplied RGBA into an I420 frame without rotation. Luma uses the source pixel
+/// at full resolution; chroma uses the alpha-weighted average of each 2x2 source block.
+fn composite_premultiplied_rgba_into_i420(
+    frame: &mut YuvFrame,
+    source_width: usize,
+    source_height: usize,
+    mut source: impl FnMut(usize, usize) -> [u8; 4],
+) -> CompositorAlphaStats {
+    let width = frame.width.min(source_width);
+    let height = frame.height.min(source_height);
+    if width == 0 || height == 0 {
+        return CompositorAlphaStats::default();
+    }
+
+    let mut alpha_stats = CompositorAlphaStats::default();
+
+    for y in 0..height {
+        for x in 0..width {
+            let [r_p, g_p, b_p, alpha] = source(x, y);
+            if alpha == 0 {
+                continue;
+            }
+            alpha_stats.pixels += 1;
+            let bounds = alpha_stats.bounds.get_or_insert((x, y, x, y));
+            bounds.0 = bounds.0.min(x);
+            bounds.1 = bounds.1.min(y);
+            bounds.2 = bounds.2.max(x);
+            bounds.3 = bounds.3.max(y);
+            let r = ((r_p as u32 * 255) / alpha as u32).min(255) as u8;
+            let g = ((g_p as u32 * 255) / alpha as u32).min(255) as u8;
+            let b = ((b_p as u32 * 255) / alpha as u32).min(255) as u8;
+            let (src_y, _, _) = rgb_to_BT601_yuv(r, g, b);
+            frame.y[y * frame.width + x] =
+                blend_channel(frame.y[y * frame.width + x], src_y, alpha as u32);
+        }
+    }
+
+    let chroma_width = width.div_ceil(2);
+    let chroma_height = height.div_ceil(2);
+    let dst_chroma_width = frame.width / 2;
+    for cy in 0..chroma_height {
+        for cx in 0..chroma_width {
+            let mut alpha_sum = 0u32;
+            let mut weighted_u = 0u32;
+            let mut weighted_v = 0u32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let x = cx * 2 + dx;
+                    let y = cy * 2 + dy;
+                    if x >= width || y >= height {
+                        continue;
+                    }
+                    let [r_p, g_p, b_p, alpha] = source(x, y);
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let r = ((r_p as u32 * 255) / alpha as u32).min(255) as u8;
+                    let g = ((g_p as u32 * 255) / alpha as u32).min(255) as u8;
+                    let b = ((b_p as u32 * 255) / alpha as u32).min(255) as u8;
+                    let (_, src_u, src_v) = rgb_to_BT601_yuv(r, g, b);
+                    alpha_sum += alpha as u32;
+                    weighted_u += src_u as u32 * alpha as u32;
+                    weighted_v += src_v as u32 * alpha as u32;
+                }
+            }
+            if alpha_sum == 0 || cx >= dst_chroma_width || cy >= frame.height / 2 {
+                continue;
+            }
+            let dst_idx = cy * dst_chroma_width + cx;
+            let denominator = 4 * 255u32;
+            let dst_u = frame.u[dst_idx] as u32;
+            let dst_v = frame.v[dst_idx] as u32;
+            frame.u[dst_idx] = ((dst_u * (denominator - alpha_sum) + weighted_u + denominator / 2)
+                / denominator) as u8;
+            frame.v[dst_idx] = ((dst_v * (denominator - alpha_sum) + weighted_v + denominator / 2)
+                / denominator) as u8;
+        }
+    }
+    alpha_stats
 }
 
 // ============================================================================
@@ -4593,6 +5323,107 @@ mod tests {
         let again = patch_hw_annex_b_for_car_hu(&out);
         assert_eq!(again, out);
     }
+    #[cfg(feature = "slint-ui-wasm-state")]
+    #[test]
+    fn video_overlay_runtime_descriptor_tracks_decoded_frame_size() {
+        let target = WasmVideoOverlayTarget {
+            id: "main-wasm".into(),
+            kind: "main".into(),
+        };
+        let mut outputs = vec![
+            crate::ui_wasm::RuntimeOutput {
+                id: "main-wasm".into(),
+                kind: "main".into(),
+                channel: Some(1),
+                width: 1920,
+                height: 1080,
+                video_width: 1920,
+                video_height: 1080,
+                rotation: 0,
+                touch_rotation: 0,
+                touch_enabled: true,
+                available: true,
+            },
+            crate::ui_wasm::RuntimeOutput {
+                id: "aux-wasm".into(),
+                kind: "auxiliary".into(),
+                channel: Some(2),
+                width: 800,
+                height: 480,
+                video_width: 800,
+                video_height: 480,
+                rotation: 0,
+                touch_rotation: 0,
+                touch_enabled: true,
+                available: true,
+            },
+        ];
+        assert!(update_wasm_video_runtime_output(
+            &mut outputs,
+            &target,
+            1,
+            (1280, 720)
+        ));
+        assert_eq!((outputs[0].width, outputs[0].height), (1280, 720));
+        assert_eq!(
+            (outputs[0].video_width, outputs[0].video_height),
+            (1280, 720)
+        );
+        assert_eq!(
+            (outputs[1].width, outputs[1].height),
+            (800, 480),
+            "AUX routing descriptor changed"
+        );
+        assert!(!update_wasm_video_runtime_output(
+            &mut outputs,
+            &target,
+            2,
+            (123, 45)
+        ));
+    }
+
+    #[cfg(feature = "slint-ui-wasm-state")]
+    #[test]
+    fn synthesized_video_descriptor_uses_full_decoded_frame_dimensions() {
+        let target = WasmVideoOverlayTarget {
+            id: "main-wasm".into(),
+            kind: "main".into(),
+        };
+        let mut outputs = vec![crate::ui_wasm::RuntimeOutput {
+            id: "aux-wasm".into(),
+            kind: "auxiliary".into(),
+            channel: Some(2),
+            width: 400,
+            height: 225,
+            video_width: 400,
+            video_height: 225,
+            rotation: 0,
+            touch_rotation: 0,
+            touch_enabled: false,
+            available: true,
+        }];
+        assert!(ensure_wasm_video_runtime_output(
+            &mut outputs,
+            &target,
+            1,
+            (1280, 720)
+        ));
+        let descriptor = outputs
+            .iter()
+            .find(|output| output.id == target.id)
+            .expect("synthesized main descriptor");
+        assert_eq!(
+            (descriptor.width, descriptor.height),
+            (1280, 720),
+            "missing target must not inherit the stale 400x225 descriptor"
+        );
+        assert_eq!(
+            (descriptor.video_width, descriptor.video_height),
+            (1280, 720)
+        );
+    }
+
+    /// Checks everything the VUI patch must keep and the VUI it must write.
     use super::*;
 
     /// Checks everything the VUI patch must keep and the VUI it must write.
@@ -4696,6 +5527,103 @@ mod tests {
         assert!(!output_display_matches("aux-2", aux, Some(&id)));
     }
 
+    #[cfg(feature = "slint-ui-wasm-state")]
+    #[test]
+    fn wasm_video_targets_use_canonical_roles_and_runtime_dimensions() {
+        let cluster = wasm_video_overlay_target("cluster-wasm", DisplayType::DISPLAY_TYPE_CLUSTER);
+        assert_eq!(
+            (cluster.id.as_str(), cluster.kind.as_str()),
+            ("cluster-wasm", "cluster")
+        );
+        let auxiliary = wasm_video_overlay_target("aux-wasm", DisplayType::DISPLAY_TYPE_AUXILIARY);
+        assert_eq!(
+            (auxiliary.id.as_str(), auxiliary.kind.as_str()),
+            ("aux-wasm", "auxiliary")
+        );
+        let descriptor = wasm_video_runtime_output(&cluster, 0x12, 1920, 1080);
+        assert_eq!(descriptor.channel, Some(0x12));
+        assert_eq!(
+            (
+                descriptor.width,
+                descriptor.height,
+                descriptor.video_width,
+                descriptor.video_height
+            ),
+            (1920, 1080, 1920, 1080)
+        );
+    }
+
+    #[cfg(feature = "slint-ui-wasm-state")]
+    #[test]
+    fn video_overlay_target_uses_registered_output_id_for_initial_dimensions() {
+        let target = wasm_video_overlay_target("main-wasm", DisplayType::DISPLAY_TYPE_MAIN);
+        let mut outputs = vec![crate::ui_wasm::RuntimeOutput {
+            id: "main-wasm".into(),
+            kind: "main".into(),
+            channel: Some(1),
+            width: 420,
+            height: 132,
+            video_width: 420,
+            video_height: 132,
+            rotation: 0,
+            touch_rotation: 0,
+            touch_enabled: true,
+            available: true,
+        }];
+
+        assert!(update_wasm_video_runtime_output(
+            &mut outputs,
+            &target,
+            1,
+            (1920, 1080),
+        ));
+        assert_eq!(
+            (
+                outputs[0].width,
+                outputs[0].height,
+                outputs[0].video_width,
+                outputs[0].video_height,
+            ),
+            (1920, 1080, 1920, 1080),
+            "the guest must receive the decoded full output size on its first layout"
+        );
+    }
+    #[cfg(feature = "slint-ui-wasm-state")]
+    #[test]
+    fn missing_drm_target_gets_decoded_runtime_descriptor() {
+        let target = wasm_video_overlay_target("main-wasm", DisplayType::DISPLAY_TYPE_MAIN);
+        let auxiliary = crate::ui_wasm::RuntimeOutput {
+            id: "aux-wasm".into(),
+            kind: "auxiliary".into(),
+            channel: Some(2),
+            width: 800,
+            height: 480,
+            video_width: 800,
+            video_height: 480,
+            rotation: 0,
+            touch_rotation: 0,
+            touch_enabled: true,
+            available: true,
+        };
+        let mut outputs = vec![auxiliary.clone()];
+
+        ensure_wasm_video_runtime_output(&mut outputs, &target, 1, (1024, 600));
+
+        let main = outputs
+            .iter()
+            .find(|output| output.id == "main-wasm")
+            .expect("missing target descriptor");
+        assert_eq!(
+            (main.width, main.height, main.video_width, main.video_height),
+            (1024, 600, 1024, 600)
+        );
+        assert_eq!(
+            outputs.iter().find(|output| output.id == "aux-wasm"),
+            Some(&auxiliary),
+            "adding the main target must not alter AUX routing"
+        );
+    }
+
     #[test]
     fn output_prefers_the_injected_display() {
         let mut sdr = ServiceDiscoveryResponse::new();
@@ -4711,10 +5639,14 @@ mod tests {
             sdr.services.push(svc);
         }
         let injected = HashMap::from([(8, "cluster-1".to_string())]);
-        let (channel, video) = output_channel(&sdr, "cluster", &injected).unwrap();
-        assert_eq!((channel, video.unwrap().width_margin()), (8, 100));
-        let (channel, _) = output_channel(&sdr, "cluster", &HashMap::new()).unwrap();
+        let (channel, video, display_type) = output_channel(&sdr, "cluster", &injected).unwrap();
+        assert_eq!(
+            (channel, video.unwrap().width_margin(), display_type),
+            (8, 100, DisplayType::DISPLAY_TYPE_CLUSTER)
+        );
+        let (channel, _, display_type) = output_channel(&sdr, "cluster", &HashMap::new()).unwrap();
         assert_eq!(channel, 3);
+        assert_eq!(display_type, DisplayType::DISPLAY_TYPE_CLUSTER);
         assert!(output_channel(&sdr, "main", &HashMap::new()).is_none());
     }
 
@@ -4732,6 +5664,76 @@ mod tests {
             process_video_media_message(ch, msg.clone()),
             (vec![msg], false)
         );
+    }
+    #[cfg(feature = "slint-ui-wasm-state")]
+    #[test]
+    fn invalid_wasm_video_guest_keeps_original_stream() {
+        let _guard = lock_test_state();
+        let ch: u8 = 0x7b;
+        register_test_channel(ch);
+        VIDEO_ENCODERS.lock().unwrap().remove(&ch);
+        WASM_VIDEO_OVERLAY_CONFIGS.lock().unwrap().insert(
+            ch,
+            WasmVideoOverlayConfig {
+                guest_path: PathBuf::from("/definitely/missing/video-overlay.wasm"),
+                target: WasmVideoOverlayTarget {
+                    id: "cluster".to_string(),
+                    kind: "cluster".to_string(),
+                },
+                allowlist: Vec::new(),
+                default_output: None,
+            },
+        );
+
+        let mut encoder = Encoder::new(EncoderConfig::baseline(320, 192)).unwrap();
+        let mut msg = vec![0x00, 0x00, 0, 0, 0, 0, 0, 1, 0xE2, 0x40];
+        msg.extend_from_slice(&encoder.encode(&YuvFrame::black(320, 192)));
+        assert_eq!(
+            process_video_media_message(ch, msg.clone()),
+            (vec![msg], false)
+        );
+        WASM_VIDEO_OVERLAY_CONFIGS.lock().unwrap().remove(&ch);
+    }
+
+    #[test]
+    fn rgba_i420_composite_respects_source_dimensions() {
+        let mut frame = YuvFrame {
+            width: 4,
+            height: 2,
+            y: vec![16; 8],
+            u: vec![128; 2],
+            v: vec![128; 2],
+        };
+        let alpha_stats = composite_premultiplied_rgba_into_i420(&mut frame, 2, 1, |x, y| {
+            if x < 2 && y == 0 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        });
+        assert_eq!(alpha_stats.pixels, 2);
+        assert_eq!(alpha_stats.bounds, Some((0, 0, 1, 0)));
+        assert!(frame.y[..2].iter().all(|&value| value == 82));
+        assert!(frame.y[2..].iter().all(|&value| value == 16));
+        assert_eq!(frame.u[0], 109);
+        assert_eq!(frame.v[0], 184);
+        assert_eq!(frame.u[1], 128);
+        assert_eq!(frame.v[1], 128);
+    }
+
+    #[test]
+    fn rgba_i420_composite_uses_bt601_alpha_blend() {
+        let mut frame = YuvFrame {
+            width: 2,
+            height: 2,
+            y: vec![16; 4],
+            u: vec![128],
+            v: vec![128],
+        };
+        composite_premultiplied_rgba_into_i420(&mut frame, 2, 2, |_, _| [255, 0, 0, 128]);
+        assert!(frame.y.iter().all(|&value| value == 49));
+        assert_eq!(frame.u[0], 109);
+        assert_eq!(frame.v[0], 184);
     }
 
     #[test]

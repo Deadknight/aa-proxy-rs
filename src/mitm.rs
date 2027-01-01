@@ -177,6 +177,12 @@ pub struct ModifyContext {
     pub(crate) hu_tx: Option<Sender<Packet>>,
     /// Clock of the touches from our own touchscreens; `None` if there are none.
     pub(crate) touch_clock: Option<Arc<crate::touch::TouchClock>>,
+    /// HU/DHU input-source channel to the selected main/cluster WASM video overlay route.
+    pub(crate) hu_input_overlay_routes: HashMap<u8, crate::touch::HuInputRoute>,
+    /// Per-input-channel gesture capture state for HU/DHU overlay routing.
+    pub(crate) hu_input_overlay_active: HashMap<u8, bool>,
+    pub(crate) hu_input_overlay_last_position: HashMap<u8, crate::touch::HuOverlayPosition>,
+    pub(crate) hu_input_overlay_warned: HashSet<u8>,
     pub(crate) hu_input_state: HuInputState,
     /// Shared offset→sink map. TCP listeners are created lazily from the rewritten SDR,
     /// so audio/video port count follows the actual media sink services instead of a fixed pool.
@@ -2486,6 +2492,132 @@ fn build_input_binding_response(channel: u8) -> Result<Packet> {
         payload,
     })
 }
+fn refresh_hu_input_overlay_routes(
+    msg: &ServiceDiscoveryResponse,
+    outputs: &[crate::overlay::ActiveOutput],
+    ctx: &mut ModifyContext,
+) {
+    ctx.hu_input_overlay_routes.clear();
+    ctx.hu_input_overlay_active.clear();
+    ctx.hu_input_overlay_last_position.clear();
+    ctx.hu_input_overlay_warned.clear();
+
+    let output_transforms: HashMap<u8, crate::touch::HuInputTransform> = outputs
+        .iter()
+        .filter_map(|output| {
+            let channel = output.channel?;
+            output
+                .profile
+                .ui_wasm_video_overlay
+                .then(|| (channel, crate::touch::HuInputTransform::new(output)))
+        })
+        .collect();
+
+    for (svc, source) in msg.services.iter().filter_map(|svc| {
+        svc.input_source_service
+            .as_ref()
+            .map(|source| (svc, source))
+    }) {
+        let input_channel = match u8::try_from(svc.id()) {
+            Ok(channel) => channel,
+            Err(_) => continue,
+        };
+        if !source.has_display_id() {
+            if !output_transforms.is_empty() {
+                warn!(
+                    "{} HU input channel {:#04x} has no display_id; refusing to guess a WASM video overlay target",
+                    get_name(ProxyType::HeadUnit),
+                    input_channel
+                );
+            }
+            continue;
+        }
+
+        let input_size = source
+            .touchscreen
+            .first()
+            .map(|touchscreen| (touchscreen.width(), touchscreen.height()))
+            .or_else(|| {
+                source
+                    .touchpad
+                    .iter()
+                    .find(|touchpad| touchpad.ui_absolute())
+                    .map(|touchpad| (touchpad.width(), touchpad.height()))
+            })
+            .and_then(|(width, height)| {
+                (width > 1 && height > 1).then_some((width as u32, height as u32))
+            });
+        let Some(input_size) = input_size else {
+            if !output_transforms.is_empty() {
+                warn!(
+                    "{} HU input channel {:#04x} advertises no usable absolute touchscreen/touchpad dimensions; \
+                     WASM video overlay input is disabled for this source",
+                    get_name(ProxyType::HeadUnit),
+                    input_channel
+                );
+            }
+            continue;
+        };
+
+        let candidates: Vec<u8> = msg
+            .services
+            .iter()
+            .filter_map(|svc| {
+                let channel = u8::try_from(svc.id()).ok()?;
+                let sink = svc.media_sink_service.as_ref()?;
+                let is_video = !sink.video_configs.is_empty()
+                    || sink.available_type() == MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP;
+                (is_video
+                    && sink.display_id() == source.display_id()
+                    && matches!(
+                        sink.display_type(),
+                        DisplayType::DISPLAY_TYPE_MAIN | DisplayType::DISPLAY_TYPE_CLUSTER
+                    )
+                    && output_transforms.contains_key(&channel))
+                .then_some(channel)
+            })
+            .collect();
+
+        if candidates.len() != 1 {
+            if candidates.len() > 1 {
+                warn!(
+                    "{} HU input channel {:#04x} maps to {} selected main/cluster WASM video channels; \
+                     refusing to guess",
+                    get_name(ProxyType::HeadUnit),
+                    input_channel,
+                    candidates.len()
+                );
+            } else if !output_transforms.is_empty() {
+                info!(
+                    "{} HU input channel {:#04x} has no selected main/cluster WASM video overlay target for display_id={}; \
+                     leaving the original input path untouched",
+                    get_name(ProxyType::HeadUnit),
+                    input_channel,
+                    source.display_id()
+                );
+            }
+            continue;
+        }
+        let video_channel = candidates[0];
+        ctx.hu_input_overlay_routes.insert(
+            input_channel,
+            crate::touch::HuInputRoute {
+                video_channel,
+                input_size,
+                transform: output_transforms
+                    .get(&video_channel)
+                    .expect("candidate came from output_transforms")
+                    .clone(),
+            },
+        );
+        info!(
+            "{} HU input channel {:#04x} routes absolute pointer coordinates to WASM video overlay channel {:#04x}",
+            get_name(ProxyType::HeadUnit),
+            input_channel,
+            video_channel
+        );
+    }
+}
 
 /// packet modification hook
 pub async fn pkt_modify_hook(
@@ -2524,6 +2656,13 @@ pub async fn pkt_modify_hook(
                 clock.observe(timestamp);
             }
         }
+        crate::touch::route_hu_input_to_wasm_overlay(
+            pkt,
+            &ctx.hu_input_overlay_routes,
+            &mut ctx.hu_input_overlay_active,
+            &mut ctx.hu_input_overlay_last_position,
+            &mut ctx.hu_input_overlay_warned,
+        );
     }
 
     // Remember the real HU's own video focus (HU -> phone) so the media tap keyframe
@@ -4194,6 +4333,7 @@ pub async fn pkt_modify_hook(
                 cfg,
                 &ctx.injected_media_profile_ids,
             );
+            refresh_hu_input_overlay_routes(&msg, &outputs, ctx);
             // Only once, even if the car repeats its service discovery response.
             if ctx.touch_clock.is_none() && outputs.iter().any(|o| o.profile.touch_enabled) {
                 if let Some(tx) = &ctx.hu_tx {
@@ -5315,6 +5455,10 @@ pub async fn proxy<D: IoDeviceTrait>(
         ev_tx,
         hu_tx,
         touch_clock: None,
+        hu_input_overlay_routes: HashMap::new(),
+        hu_input_overlay_active: HashMap::new(),
+        hu_input_overlay_last_position: HashMap::new(),
+        hu_input_overlay_warned: HashSet::new(),
         hu_input_state: HuInputState::default(),
         media_sinks,
         shared_media_channels,
@@ -5961,6 +6105,10 @@ mod tests {
             input_channel: None,
             hu_tx: None,
             touch_clock: None,
+            hu_input_overlay_routes: HashMap::new(),
+            hu_input_overlay_active: HashMap::new(),
+            hu_input_overlay_last_position: HashMap::new(),
+            hu_input_overlay_warned: HashSet::new(),
             hu_input_state: HuInputState::default(),
             media_sinks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             shared_media_channels: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -6003,6 +6151,91 @@ mod tests {
             final_length,
             payload: payload.to_vec(),
         }
+    }
+
+    #[test]
+    fn maps_hu_touchscreen_to_selected_wasm_video_channel() {
+        let mut msg = ServiceDiscoveryResponse::new();
+
+        let mut video = VideoConfiguration::new();
+        video.set_codec_resolution(VideoCodecResolutionType::VIDEO_1920x1080);
+        let mut sink = MediaSinkService::new();
+        sink.set_available_type(MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP);
+        sink.set_display_id(0);
+        sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
+        sink.video_configs.push(video);
+        let mut media = Service::new();
+        media.set_id(2);
+        media.media_sink_service = Some(sink).into();
+        msg.services.push(media);
+
+        // A simultaneous AUX DRM sink must not steal the main HU input binding.
+        let mut aux_sink = MediaSinkService::new();
+        aux_sink.set_available_type(MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP);
+        aux_sink.set_display_id(1);
+        aux_sink.set_display_type(DisplayType::DISPLAY_TYPE_AUXILIARY);
+        let mut aux_media = Service::new();
+        aux_media.set_id(1);
+        aux_media.media_sink_service = Some(aux_sink).into();
+        msg.services.push(aux_media);
+
+        let mut source = InputSourceService::new();
+        source.set_display_id(0);
+        let mut touchscreen = input_source_service::TouchScreen::new();
+        touchscreen.set_width(1920);
+        touchscreen.set_height(1080);
+        source.touchscreen.push(touchscreen);
+        let mut input = Service::new();
+        input.set_id(3);
+        input.input_source_service = Some(source).into();
+        msg.services.push(input);
+
+        let mut ctx = test_ctx();
+        let main_output = crate::overlay::ActiveOutput {
+            profile: crate::inject_displays::DrmOutputProfile {
+                ui_wasm_video_overlay: true,
+                ..Default::default()
+            },
+            channel: Some(2),
+            video_size: (1920, 1080),
+            margins: (0, 0),
+            screen_size: (1920, 1080),
+        };
+        let aux_output = crate::overlay::ActiveOutput {
+            profile: crate::inject_displays::DrmOutputProfile {
+                rotation: 270,
+                ..Default::default()
+            },
+            channel: Some(1),
+            video_size: (800, 480),
+            margins: (0, 0),
+            screen_size: (400, 1280),
+        };
+        refresh_hu_input_overlay_routes(&msg, &[main_output, aux_output], &mut ctx);
+
+        let route = ctx.hu_input_overlay_routes.get(&3).expect("route");
+        assert_eq!(route.video_channel, 2);
+        assert_eq!(route.input_size, (1920, 1080));
+    }
+
+    #[test]
+    fn does_not_guess_relative_touchpad_as_overlay_pointer_source() {
+        let mut msg = ServiceDiscoveryResponse::new();
+        let mut source = InputSourceService::new();
+        source.set_display_id(0);
+        let mut touchpad = input_source_service::TouchPad::new();
+        touchpad.set_width(1920);
+        touchpad.set_height(1080);
+        touchpad.set_ui_absolute(false);
+        source.touchpad.push(touchpad);
+        let mut input = Service::new();
+        input.set_id(3);
+        input.input_source_service = Some(source).into();
+        msg.services.push(input);
+
+        let mut ctx = test_ctx();
+        refresh_hu_input_overlay_routes(&msg, &[], &mut ctx);
+        assert!(ctx.hu_input_overlay_routes.is_empty());
     }
 
     #[test]

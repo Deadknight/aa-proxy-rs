@@ -23,7 +23,9 @@
     output: {id:'',enabled:true,device:'/dev/dri/card0',connector:'',display:'main',
       rotation:0,scaling:true,crop_enabled:false,crop_mode:'percent',
       crop_x:0,crop_y:0,crop_w:0,crop_h:0,touch_enabled:false,touch_device:'',touch_rotation:0,
-      ui_wasm_state:false,ui_wasm_guest:'',ui_only:false,ui_debug_overlay:false}
+      ui_wasm_state:false,ui_wasm_guest:'',ui_wasm_video_overlay:false,
+      ui_wasm_video_overlay_allowlist:[],ui_wasm_video_overlay_default:'',
+      ui_only:false,ui_debug_overlay:false}
   };
   let state = {enabled:true,displays:[],outputs:[],file:'',requires_reconnect:true,display_id_mode:'auto_max_plus_one'};
   let media = [];
@@ -96,7 +98,8 @@
       `Display: ${output.display||'—'} · Rotation: ${output.rotation}°`,
       `Scaling: ${output.scaling?'Enabled':'Disabled'} · Crop: ${output.crop_enabled?`${output.crop_mode} ${output.crop_x},${output.crop_y} ${output.crop_w}×${output.crop_h}`:'Disabled'}`,
       `Touch: ${output.touch_enabled?`${output.touch_device||'No device'} · ${output.touch_rotation}°`:'Disabled'}`,
-      `WASM Slint UI: ${output.ui_wasm_state?'Enabled':'Off'}${output.ui_wasm_guest?' · '+output.ui_wasm_guest:' '}`
+      `WASM Slint UI: ${output.ui_wasm_state?'Enabled':'Off'}${output.ui_wasm_guest?' · '+output.ui_wasm_guest:' '}`,
+      `Video overlay target: ${output.ui_wasm_video_overlay?'Enabled':'Off'}${output.ui_wasm_video_overlay_default?' · default '+output.ui_wasm_video_overlay_default:''}`
     ].forEach(line=>spec(details,line));
     el.append(details);
     const actions=node('div','di-card-actions');
@@ -243,6 +246,9 @@
     outputField('touch_rotation').value=String(p.touch_rotation);
     outputField('ui_wasm_state').checked=!!p.ui_wasm_state;
     setOutputField('ui_wasm_guest',p.ui_wasm_guest);
+    outputField('ui_wasm_video_overlay').checked=!!p.ui_wasm_video_overlay;
+    setOutputField('ui_wasm_video_overlay_allowlist',(p.ui_wasm_video_overlay_allowlist||[]).join(', '));
+    setOutputField('ui_wasm_video_overlay_default',p.ui_wasm_video_overlay_default||'');
     outputField('ui_only').checked=!!p.ui_only;
     outputField('ui_debug_overlay').checked=!!p.ui_debug_overlay;
     $('di-output-editor-heading').textContent=p.id?'Edit physical output':'Add physical output';
@@ -267,6 +273,10 @@
     p.touch_rotation=Number(outputField('touch_rotation').value);
     p.ui_wasm_state=outputField('ui_wasm_state').checked;
     p.ui_wasm_guest=outputField('ui_wasm_guest').value.trim();
+    p.ui_wasm_video_overlay=outputField('ui_wasm_video_overlay').checked;
+    p.ui_wasm_video_overlay_allowlist=outputField('ui_wasm_video_overlay_allowlist').value
+      .split(',').map(value=>value.trim()).filter(Boolean);
+    p.ui_wasm_video_overlay_default=outputField('ui_wasm_video_overlay_default').value.trim()||null;
     p.ui_only=outputField('ui_only').checked;
     p.ui_debug_overlay=outputField('ui_debug_overlay').checked;
     return p;

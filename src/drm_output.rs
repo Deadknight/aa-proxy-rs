@@ -1165,7 +1165,7 @@ impl DrmDevice {
         #[cfg(feature = "slint-ui")]
         let ui_id = self.id.clone();
         #[cfg(feature = "slint-ui")]
-        let ui_enabled = self.ui_wasm_state && !self.ui_wasm_guest.as_os_str().is_empty();
+        let ui_enabled = ui_enabled_for(&ui_id);
         let target_fb_id = {
             let target = if self.active_front {
                 &mut self.back
@@ -1299,7 +1299,7 @@ impl DrmDevice {
 
     #[cfg(feature = "slint-ui")]
     fn render_ui_only_frame(&mut self) {
-        if !self.ui_only || !self.ui_wasm_state {
+        if !self.ui_only || !ui_enabled_for(&self.id) {
             return;
         }
         let target_fb_id = {
@@ -1464,9 +1464,30 @@ static UI_GENERATION: AtomicU64 = AtomicU64::new(0);
 static UI_ONLY_RUNNING: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "slint-ui")]
 static UI_OUTPUTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-#[cfg(feature = "slint-ui")]
-static UI_OUTPUT_SIZES: LazyLock<Mutex<HashMap<String, (usize, usize)>>> =
+#[cfg(feature = "slint-ui-wasm-state")]
+static UI_OUTPUT_DESCRIPTORS: LazyLock<Mutex<HashMap<String, crate::ui_wasm::RuntimeOutput>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(feature = "slint-ui-wasm-state")]
+static UI_OUTPUT_ROUTER: LazyLock<Arc<Mutex<crate::ui_wasm::UiOutputRouter>>> =
+    LazyLock::new(|| Arc::new(Mutex::new(crate::ui_wasm::UiOutputRouter::default())));
+
+#[cfg(feature = "slint-ui-wasm-state")]
+pub(crate) fn ui_output_router() -> Arc<Mutex<crate::ui_wasm::UiOutputRouter>> {
+    UI_OUTPUT_ROUTER.clone()
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+pub(crate) fn runtime_outputs() -> Vec<crate::ui_wasm::RuntimeOutput> {
+    UI_OUTPUT_DESCRIPTORS
+        .lock()
+        .map(|descriptors| descriptors.values().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[cfg(not(feature = "slint-ui-wasm-state"))]
+pub(crate) fn runtime_outputs() -> Vec<()> {
+    Vec::new()
+}
 #[cfg(feature = "slint-ui")]
 static UI_LAYOUTS: LazyLock<Mutex<HashMap<String, UiOverlayLayout>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -1508,8 +1529,14 @@ fn clear_ui_state() {
     if let Ok(mut outputs) = UI_OUTPUTS.lock() {
         outputs.clear();
     }
-    if let Ok(mut sizes) = UI_OUTPUT_SIZES.lock() {
-        sizes.clear();
+    #[cfg(feature = "slint-ui-wasm-state")]
+    if let Ok(mut descriptors) = UI_OUTPUT_DESCRIPTORS.lock() {
+        descriptors.clear();
+    }
+    #[cfg(feature = "slint-ui-wasm-state")]
+    if let Ok(mut router) = UI_OUTPUT_ROUTER.lock() {
+        router.clear_guests();
+        router.set_outputs(std::iter::empty());
     }
     if let Ok(mut layouts) = UI_LAYOUTS.lock() {
         layouts.clear();
@@ -1551,10 +1578,29 @@ fn start_ui_only_renderer() {
 /// Returns whether the Slint UI is active on the output with this id.
 #[cfg(feature = "slint-ui")]
 pub fn ui_enabled_for(id: &str) -> bool {
-    UI_OUTPUTS
+    if UI_OUTPUTS
         .lock()
         .map(|outputs| outputs.contains(id))
         .unwrap_or(false)
+    {
+        return true;
+    }
+    #[cfg(feature = "slint-ui-wasm-state")]
+    if let Ok(router) = UI_OUTPUT_ROUTER.lock() {
+        return !router.compose_z_order(id).is_empty();
+    }
+    false
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+fn ui_guest_for_output(id: &str) -> Option<String> {
+    UI_OUTPUT_ROUTER.lock().ok().and_then(|router| {
+        router
+            .compose_z_order(id)
+            .into_iter()
+            .next()
+            .map(str::to_string)
+    })
 }
 
 /// Returns the latest validated guest layout for native touch hit-testing.
@@ -1634,6 +1680,16 @@ fn render_and_composite_ui(
     wasm_guest: &Path,
 ) {
     let generation = UI_GENERATION.load(Ordering::Acquire);
+    #[cfg(feature = "slint-ui-wasm-state")]
+    let guest_id = ui_guest_for_output(id);
+    #[cfg(not(feature = "slint-ui-wasm-state"))]
+    let guest_id = Some(id.to_string());
+    let Some(guest_id) = guest_id else {
+        if let Ok(mut layouts) = UI_LAYOUTS.lock() {
+            layouts.remove(id);
+        }
+        return;
+    };
     let events: Vec<crate::ui_engine::UiPointerEvent> = UI_INPUT
         .lock()
         .ok()
@@ -1650,16 +1706,24 @@ fn render_and_composite_ui(
     UI_OVERLAYS.with(|overlays| {
         let mut overlays = overlays.borrow_mut();
         overlays.retain(|_, state| state.generation == generation);
-        let state = overlays.entry(id.to_string()).or_insert_with(|| {
+        let state = overlays.entry(guest_id.clone()).or_insert_with(|| {
             #[cfg(feature = "slint-ui-wasm-state")]
             let wasm = if wasm_state && !wasm_guest.as_os_str().is_empty() {
-                match crate::ui_wasm::WasmUiStateScript::load(wasm_guest) {
+                match crate::ui_wasm::WasmUiStateScript::load_with_router(
+                    wasm_guest,
+                    UI_OUTPUT_ROUTER.clone(),
+                    guest_id.clone(),
+                ) {
                     Ok(script) => Some(script),
                     Err(err) => {
                         warn!(
                             "{} output {}: failed to load UI WASM guest {}: {}; overlay disabled",
                             NAME, id, wasm_guest.display(), err
                         );
+                        #[cfg(feature = "slint-ui-wasm-state")]
+                        if let Ok(mut router) = UI_OUTPUT_ROUTER.lock() {
+                            router.remove_guest(&guest_id);
+                        }
                         None
                     }
                 }
@@ -1695,7 +1759,7 @@ fn render_and_composite_ui(
             });
             if wasm.is_none() || engine.is_none() {
                 if let Ok(mut outputs) = UI_OUTPUTS.lock() {
-                    outputs.remove(id);
+                    outputs.remove(&guest_id);
                 }
             }
             UiOverlayState {
@@ -1709,22 +1773,28 @@ fn render_and_composite_ui(
             }
         });
 
+        let physical_size = physical_size_for_output((width, height), transform);
+        if let Some(engine) = state.engine.as_mut() {
+            if let Err(err) = engine.resize(physical_size.0 as u32, physical_size.1 as u32) {
+                warn!(
+                    "{} output {}: failed to resize generic Slint UI to {}x{}: {}; overlay disabled",
+                    NAME, id, physical_size.0, physical_size.1, err
+                );
+                if let Ok(mut outputs) = UI_OUTPUTS.lock() {
+                    outputs.remove(&guest_id);
+                }
+                if let Ok(mut layouts) = UI_LAYOUTS.lock() {
+                    layouts.remove(id);
+                }
+                return;
+            }
+        }
         state.last_pointer = events.last().copied().or(state.last_pointer);
         #[cfg(feature = "slint-ui-wasm-state")]
         if let Some(script) = state.wasm.as_mut() {
-            let outputs = UI_OUTPUT_SIZES
+            let outputs = UI_OUTPUT_DESCRIPTORS
                 .lock()
-                .map(|sizes| {
-                    sizes
-                        .iter()
-                        .map(|(id, (width, height))| crate::ui_wasm::RuntimeOutput {
-                            id: id.clone(),
-                            width: *width as u32,
-                            height: *height as u32,
-                            available: true,
-                        })
-                        .collect::<Vec<_>>()
-                })
+                .map(|descriptors| descriptors.values().cloned().collect::<Vec<_>>())
                 .unwrap_or_default();
             script.set_runtime_outputs(outputs);
             let mut failed = false;
@@ -1768,10 +1838,28 @@ fn render_and_composite_ui(
             if failed {
                 state.wasm = None;
                 state.engine = None;
+                #[cfg(feature = "slint-ui-wasm-state")]
+                if let Ok(mut router) = UI_OUTPUT_ROUTER.lock() {
+                    router.remove_guest(&guest_id);
+                }
                 if let Ok(mut outputs) = UI_OUTPUTS.lock() {
-                    outputs.remove(id);
+                    outputs.remove(&guest_id);
                 }
             }
+        }
+
+        #[cfg(feature = "slint-ui-wasm-state")]
+        if UI_OUTPUT_ROUTER
+            .lock()
+            .ok()
+            .and_then(|router| router.bound_output(&guest_id).map(str::to_string))
+            .as_deref()
+            != Some(id)
+        {
+            if let Ok(mut layouts) = UI_LAYOUTS.lock() {
+                layouts.remove(id);
+            }
+            return;
         }
 
         let Some(engine) = state.engine.as_mut() else {
@@ -1790,9 +1878,15 @@ fn render_and_composite_ui(
             }
             return;
         };
+        #[cfg(feature = "slint-ui-wasm-state")]
+        let assets = state.wasm.as_ref().map(|script| script.asset_registry());
+        #[cfg(not(feature = "slint-ui-wasm-state"))]
+        let assets = None;
+        if let Some(assets) = assets.as_ref() {
+            engine.set_assets(assets);
+        }
         let active_layout = UiOverlayLayout::from_model(layout);
-        let physical_size = physical_size_for_output((width, height), transform);
-        engine.set_layout(&active_layout.model, physical_size);
+        engine.set_layout_with_assets(&active_layout.model, physical_size, assets.as_ref());
         if let Ok(mut layouts) = UI_LAYOUTS.lock() {
             layouts.insert(id.to_string(), active_layout);
         }
@@ -1841,6 +1935,12 @@ pub struct OutputConfig {
     pub connector: String,
     /// Video channel to show. `None` renders a standalone local UI.
     pub channel: Option<u8>,
+    /// Canonical Android Auto media role for the channel.
+    pub display_kind: String,
+    /// Source video dimensions, or `(0, 0)` for a standalone local UI.
+    pub video_size: (usize, usize),
+    /// Whether a configured touchscreen is available for this output.
+    pub touch_enabled: bool,
     /// Clockwise, in degrees.
     pub rotation: u16,
     pub scaling: bool,
@@ -1854,8 +1954,33 @@ pub struct OutputConfig {
     pub ui_wasm_state: bool,
     /// WASM component path; an empty path disables the guest at runtime.
     pub ui_wasm_guest: PathBuf,
+    /// Compose the guest into the decoded video frame instead of this DRM scanout.
+    pub ui_wasm_video_overlay: bool,
     /// Touchscreen rotation used for local UI diagnostics.
     pub touch_rotation: u16,
+}
+
+#[cfg(feature = "slint-ui-wasm-state")]
+fn video_overlay_runtime_descriptor(
+    config: &OutputConfig,
+) -> Option<crate::ui_wasm::RuntimeOutput> {
+    let channel = config.channel?;
+    let (width, height) = config.video_size;
+    (config.ui_wasm_video_overlay && width != 0 && height != 0).then(|| {
+        crate::ui_wasm::RuntimeOutput {
+            id: config.id.clone(),
+            kind: config.display_kind.clone(),
+            channel: Some(channel),
+            width: width as u32,
+            height: height as u32,
+            video_width: width as u32,
+            video_height: height as u32,
+            rotation: 0,
+            touch_rotation: config.touch_rotation,
+            touch_enabled: config.touch_enabled,
+            available: true,
+        }
+    })
 }
 
 /// Replaces the active outputs. Returns the screen size of each one, `None` if it does not work.
@@ -1881,6 +2006,19 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
                 0
             }
         };
+        #[cfg(feature = "slint-ui-wasm-state")]
+        if let Some(descriptor) = video_overlay_runtime_descriptor(&config) {
+            let size = (descriptor.width as usize, descriptor.height as usize);
+            info!(
+                "{} video overlay {}: registered {}x{} runtime output without local DRM scanout",
+                NAME, config.id, size.0, size.1
+            );
+            if let Ok(mut descriptors) = UI_OUTPUT_DESCRIPTORS.lock() {
+                descriptors.insert(config.id.clone(), descriptor);
+            }
+            sizes.push(Some(size));
+            continue;
+        }
         // Different paths may lead to the same card, e.g. /dev/dri/by-path links.
         let card_path = std::fs::canonicalize(&config.path).unwrap_or(config.path.clone());
         let card = match cards.iter().find(|(path, _)| *path == card_path) {
@@ -1913,14 +2051,36 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
                     config.path.display()
                 );
                 sizes.push(Some((device.width, device.height)));
-                #[cfg(feature = "slint-ui")]
-                if let Ok(mut output_sizes) = UI_OUTPUT_SIZES.lock() {
-                    output_sizes.insert(config.id.clone(), (device.width, device.height));
+                #[cfg(feature = "slint-ui-wasm-state")]
+                if let Ok(mut descriptors) = UI_OUTPUT_DESCRIPTORS.lock() {
+                    descriptors.insert(
+                        config.id.clone(),
+                        crate::ui_wasm::RuntimeOutput {
+                            id: config.id.clone(),
+                            kind: config.display_kind.clone(),
+                            channel: config.channel,
+                            width: device.width as u32,
+                            height: device.height as u32,
+                            video_width: config.video_size.0 as u32,
+                            video_height: config.video_size.1 as u32,
+                            rotation: device.rotation,
+                            touch_rotation: config.touch_rotation,
+                            touch_enabled: config.touch_enabled,
+                            available: true,
+                        },
+                    );
                 }
                 #[cfg(feature = "slint-ui")]
-                if device.ui_wasm_state && !device.ui_wasm_guest.as_os_str().is_empty() {
+                if device.ui_wasm_state
+                    && !config.ui_wasm_video_overlay
+                    && !device.ui_wasm_guest.as_os_str().is_empty()
+                {
                     if let Ok(mut outputs) = UI_OUTPUTS.lock() {
                         outputs.insert(config.id.clone());
+                    }
+                    #[cfg(feature = "slint-ui-wasm-state")]
+                    if let Ok(mut router) = UI_OUTPUT_ROUTER.lock() {
+                        router.register_guest_on_output(config.id.clone(), config.id.clone(), 0);
                     }
                     info!(
                         "{} output {}: generic WASM Slint UI composited on {}",
@@ -1944,6 +2104,12 @@ pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
                 );
             }
         }
+    }
+    #[cfg(feature = "slint-ui-wasm-state")]
+    if let (Ok(descriptors), Ok(mut router)) =
+        (UI_OUTPUT_DESCRIPTORS.lock(), UI_OUTPUT_ROUTER.lock())
+    {
+        router.set_outputs(descriptors.values().cloned());
     }
     #[cfg(feature = "slint-ui")]
     if standalone_ui {
@@ -2236,6 +2402,77 @@ mod tests {
         assert!(connector_type_is_hdmi(11));
         assert!(connector_type_is_hdmi(12));
         assert!(!connector_type_is_hdmi(16));
+    }
+
+    #[cfg(feature = "slint-ui-wasm-state")]
+    fn test_output_config(ui_wasm_video_overlay: bool, channel: Option<u8>) -> OutputConfig {
+        OutputConfig {
+            id: if ui_wasm_video_overlay {
+                "main-wasm".into()
+            } else {
+                "hdmi-1".into()
+            },
+            path: PathBuf::from("/definitely/missing/drm-card"),
+            connector: "HDMI-A-1".into(),
+            channel,
+            display_kind: "main".into(),
+            video_size: (1920, 1080),
+            touch_enabled: true,
+            rotation: 0,
+            scaling: true,
+            crop: None,
+            ui_only: false,
+            ui_debug_overlay: false,
+            ui_wasm_state: true,
+            ui_wasm_guest: PathBuf::from("/definitely/missing/ui.wasm"),
+            ui_wasm_video_overlay,
+            touch_rotation: 90,
+        }
+    }
+
+    #[cfg(feature = "slint-ui-wasm-state")]
+    #[test]
+    fn video_overlay_registers_descriptor_without_drm_and_physical_output_still_requires_open() {
+        let overlay = test_output_config(true, Some(0x01));
+        assert_eq!(
+            video_overlay_runtime_descriptor(&overlay),
+            Some(crate::ui_wasm::RuntimeOutput {
+                id: "main-wasm".into(),
+                kind: "main".into(),
+                channel: Some(0x01),
+                width: 1920,
+                height: 1080,
+                video_width: 1920,
+                video_height: 1080,
+                rotation: 0,
+                touch_rotation: 90,
+                touch_enabled: true,
+                available: true,
+            })
+        );
+        assert_eq!(configure(vec![overlay]), vec![Some((1920, 1080))]);
+        assert_eq!(
+            runtime_outputs(),
+            vec![crate::ui_wasm::RuntimeOutput {
+                id: "main-wasm".into(),
+                kind: "main".into(),
+                channel: Some(0x01),
+                width: 1920,
+                height: 1080,
+                video_width: 1920,
+                video_height: 1080,
+                rotation: 0,
+                touch_rotation: 90,
+                touch_enabled: true,
+                available: true,
+            }]
+        );
+
+        let physical = test_output_config(false, Some(0x01));
+        assert!(video_overlay_runtime_descriptor(&physical).is_none());
+        assert_eq!(configure(vec![physical]), vec![None]);
+        assert!(runtime_outputs().is_empty());
+        disable();
     }
 
     #[test]

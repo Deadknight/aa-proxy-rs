@@ -27,6 +27,7 @@ dependencies = [
  "hex",
  "humantime",
  "hyper",
+ "i-slint-core",
  "indexmap 2.14.0",
  "libc",
  "log",

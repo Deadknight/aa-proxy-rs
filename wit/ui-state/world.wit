@@ -49,6 +49,16 @@ interface ui-state {
         value: property-value,
     }
 
+    enum asset-kind {
+        image,
+        video,
+    }
+
+    // Requests are explicit and host-owned. The returned bool only reports
+    // package validation; WASM never receives a filesystem path.
+    request-font: func(family: string, asset-id: string) -> bool;
+    request-asset: func(kind: asset-kind, asset-id: string) -> bool;
+
     record layout-node {
         id: string,
         parent: option<string>,
@@ -65,7 +75,9 @@ interface ui-state {
     }
 
     // Standard widget callbacks are normalized so guests do not depend on
-    // generated Slint callback signatures.
+    // generated Slint callback signatures. The optional native keyboard emits
+    // `key-input` with one UTF-8 key in `text` (letters/digits, `BACKSPACE`,
+    // `ENTER`, or a space) and `keyboard-close` with an empty text value.
     record widget-event {
         id: string,
         event: string,
@@ -76,8 +88,20 @@ interface ui-state {
 
     record runtime-output {
         id: string,
+        // Canonical media role (`main`, `cluster`, or `auxiliary`) when this
+        // output is attached to an Android Auto video channel.
+        kind: string,
+        channel: option<u8>,
+        // Physical DRM scanout dimensions used by the UI layout.
         width: u32,
         height: u32,
+        // Source video dimensions, or zero for a standalone UI output.
+        video-width: u32,
+        video-height: u32,
+        // Clockwise output and touch-coordinate rotations.
+        rotation: u16,
+        touch-rotation: u16,
+        touch-enabled: bool,
         available: bool,
     }
 

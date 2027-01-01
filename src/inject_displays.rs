@@ -240,6 +240,16 @@ pub struct DrmOutputProfile {
     /// Component path used when `ui_wasm_state` is enabled.
     #[serde(default, skip_serializing_if = "path_buf_is_empty")]
     pub ui_wasm_guest: PathBuf,
+    /// Composite the selected WASM UI into the decoded video channel selected by `display`.
+    /// This is opt-in, default-off, and uses unrotated source-frame coordinates.
+    #[serde(default)]
+    pub ui_wasm_video_overlay: bool,
+    /// Restrict video-overlay guest selection to these runtime output ids. Empty means any output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_wasm_video_overlay_allowlist: Vec<String>,
+    /// Optional runtime output id selected before the guest calls `select-output`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_wasm_video_overlay_default: Option<String>,
 }
 
 impl Default for DrmOutputProfile {
@@ -265,6 +275,9 @@ impl Default for DrmOutputProfile {
             ui_debug_overlay: false,
             ui_wasm_state: false,
             ui_wasm_guest: PathBuf::new(),
+            ui_wasm_video_overlay: false,
+            ui_wasm_video_overlay_allowlist: Vec::new(),
+            ui_wasm_video_overlay_default: None,
         }
     }
 }
@@ -471,6 +484,56 @@ fn validate_output(output: &DrmOutputProfile) -> Result<()> {
         return Err(anyhow!(
             "ui_wasm_state requires an HDMI connector (got '{}')",
             output.connector.trim()
+        ));
+    }
+    if output.ui_wasm_video_overlay {
+        if !output.ui_wasm_state {
+            return Err(anyhow!("ui_wasm_video_overlay requires ui_wasm_state=true"));
+        }
+        if output.rotation != 0 {
+            return Err(anyhow!(
+                "ui_wasm_video_overlay requires rotation=0; video overlays use source-frame coordinates"
+            ));
+        }
+        if output.crop_enabled
+            || output.crop_x != 0
+            || output.crop_y != 0
+            || output.crop_w != 0
+            || output.crop_h != 0
+        {
+            return Err(anyhow!(
+                "ui_wasm_video_overlay does not support crop; disable crop for source-frame composition"
+            ));
+        }
+        let mut seen = HashSet::new();
+        for id in &output.ui_wasm_video_overlay_allowlist {
+            if id.trim().is_empty() || !seen.insert(id.trim().to_ascii_lowercase()) {
+                return Err(anyhow!(
+                    "ui_wasm_video_overlay_allowlist must contain unique non-empty output ids"
+                ));
+            }
+        }
+        if let Some(default) = output
+            .ui_wasm_video_overlay_default
+            .as_deref()
+            .filter(|default| !default.trim().is_empty())
+        {
+            if !output.ui_wasm_video_overlay_allowlist.is_empty()
+                && !output
+                    .ui_wasm_video_overlay_allowlist
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(default))
+            {
+                return Err(anyhow!(
+                    "ui_wasm_video_overlay_default must be included in ui_wasm_video_overlay_allowlist"
+                ));
+            }
+        }
+    } else if !output.ui_wasm_video_overlay_allowlist.is_empty()
+        || output.ui_wasm_video_overlay_default.is_some()
+    {
+        return Err(anyhow!(
+            "ui_wasm_video_overlay_allowlist/default require ui_wasm_video_overlay=true"
         ));
     }
     Ok(())
@@ -839,6 +902,65 @@ mod tests {
             &path,
             "[[outputs]]\nid = \"dsi-1\"\nenabled = true\nconnector = \"DSI-1\"\n\
              ui_wasm_state = true\n",
+        )
+        .unwrap();
+        assert!(drm_outputs(&path).is_err());
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn wasm_video_overlay_accepts_cluster_and_rejects_transforms() {
+        let path = std::env::temp_dir().join(format!(
+            "aa-proxy-video-overlay-{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            "[[outputs]]\nid = \"cluster\"\nenabled = true\ndisplay = \"cluster\"\n\
+             ui_wasm_state = true\nui_wasm_video_overlay = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            "[[outputs]]\nid = \"cluster\"\nenabled = true\ndisplay = \"cluster\"\n\
+             ui_wasm_state = true\nui_wasm_video_overlay = true\n\
+             ui_wasm_video_overlay_allowlist = [\"hdmi-1\", \"hdmi-2\"]\n\
+             ui_wasm_video_overlay_default = \"hdmi-1\"\n",
+        )
+        .unwrap();
+        let outputs = drm_outputs(&path).unwrap();
+        assert_eq!(
+            outputs[0].ui_wasm_video_overlay_allowlist,
+            ["hdmi-1", "hdmi-2"]
+        );
+        assert_eq!(
+            outputs[0].ui_wasm_video_overlay_default.as_deref(),
+            Some("hdmi-1")
+        );
+
+        std::fs::write(
+            &path,
+            "[[outputs]]\nid = \"cluster\"\nenabled = true\ndisplay = \"cluster\"\n\
+             ui_wasm_state = true\nui_wasm_video_overlay = true\n\
+             ui_wasm_video_overlay_allowlist = [\"hdmi-1\"]\n\
+             ui_wasm_video_overlay_default = \"hdmi-2\"\n",
+        )
+        .unwrap();
+        assert!(drm_outputs(&path).is_err());
+
+        std::fs::write(
+            &path,
+            "[[outputs]]\nid = \"cluster\"\nenabled = true\ndisplay = \"cluster\"\n\
+             ui_wasm_state = true\nui_wasm_video_overlay = true\nrotation = 90\n",
+        )
+        .unwrap();
+        assert!(drm_outputs(&path).is_err());
+
+        std::fs::write(
+            &path,
+            "[[outputs]]\nid = \"cluster\"\nenabled = true\ndisplay = \"cluster\"\n\
+             ui_wasm_state = true\nui_wasm_video_overlay = true\ncrop_enabled = true\n",
         )
         .unwrap();
         assert!(drm_outputs(&path).is_err());
