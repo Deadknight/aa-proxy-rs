@@ -116,12 +116,95 @@ fn to_wit_draw_list(state_key: u64, commands: &[DrawCommand], dirty: DirtyRegion
                         ControlKind::Button => WitControlKind::Button,
                         ControlKind::CheckBox => WitControlKind::CheckBox,
                         ControlKind::Switch => WitControlKind::Switch,
+                        ControlKind::ComboBox => WitControlKind::ComboBox,
+                        ControlKind::SpinBox => WitControlKind::SpinBox,
                     },
                     text: text.clone(),
                     checked: *checked,
                     enabled: *enabled,
                 })
             }
+            DrawCommand::Slider {
+                rect,
+                value,
+                minimum,
+                maximum,
+                enabled,
+            } => WitDrawCommand::Slider(bindings::aa_proxy::dual_render::protocol::SliderCommand {
+                rect: to_wit_rect(*rect),
+                value: *value,
+                minimum: *minimum,
+                maximum: *maximum,
+                enabled: *enabled,
+            }),
+            DrawCommand::TextField {
+                rect,
+                text,
+                focused,
+                multiline,
+                caret,
+                enabled,
+            } => WitDrawCommand::TextField(
+                bindings::aa_proxy::dual_render::protocol::TextFieldCommand {
+                    rect: to_wit_rect(*rect),
+                    text: text.clone(),
+                    focused: *focused,
+                    multiline: *multiline,
+                    caret: *caret,
+                    enabled: *enabled,
+                },
+            ),
+            DrawCommand::ScrollView {
+                rect,
+                offset,
+                content_height,
+                list_view,
+            } => WitDrawCommand::Scroll(bindings::aa_proxy::dual_render::protocol::ScrollCommand {
+                rect: to_wit_rect(*rect),
+                offset: *offset,
+                content_height: *content_height,
+                list_view: *list_view,
+            }),
+            DrawCommand::ComboBox {
+                rect,
+                text,
+                items,
+                current_index,
+                enabled,
+            } => WitDrawCommand::ComboBox(
+                bindings::aa_proxy::dual_render::protocol::ComboBoxCommand {
+                    rect: to_wit_rect(*rect),
+                    text: text.clone(),
+                    items: items.clone(),
+                    current_index: *current_index,
+                    enabled: *enabled,
+                },
+            ),
+            DrawCommand::SpinBox {
+                rect,
+                text,
+                value,
+                minimum,
+                maximum,
+                step,
+                enabled,
+            } => {
+                WitDrawCommand::SpinBox(bindings::aa_proxy::dual_render::protocol::SpinBoxCommand {
+                    rect: to_wit_rect(*rect),
+                    text: text.clone(),
+                    value: *value,
+                    minimum: *minimum,
+                    maximum: *maximum,
+                    step: *step,
+                    enabled: *enabled,
+                })
+            }
+            DrawCommand::Keyboard { rect, text } => WitDrawCommand::Keyboard(
+                bindings::aa_proxy::dual_render::protocol::KeyboardCommand {
+                    rect: to_wit_rect(*rect),
+                    text: text.clone(),
+                },
+            ),
         })
         .collect();
     let dirty = if full_redraw {

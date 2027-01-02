@@ -17,7 +17,9 @@ pub const FORMAT_PREMULTIPLIED_RGBA8: u32 = 1;
 pub const MAX_DIRTY_RECTS: usize = 8;
 pub const DRAW_LIST_MAGIC: u32 = 0x5452_4441; // "ADRT" little-endian.
 pub const DRAW_LIST_HEADER_LEN: usize = 16;
-pub const DRAW_COMMAND_LEN: usize = 24;
+/// Fixed-width command records keep the shared draw-list allocation bounded while
+/// retaining enough typed payload for the host fallback renderer.
+pub const DRAW_COMMAND_LEN: usize = 64;
 pub const DIRTY_RECT_LEN: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,9 +207,11 @@ pub enum ControlKind {
     Button,
     CheckBox,
     Switch,
+    ComboBox,
+    SpinBox,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DrawCommand {
     Rect {
         rect: Rect,
@@ -224,28 +228,172 @@ pub enum DrawCommand {
         checked: bool,
         enabled: bool,
     },
+    Slider {
+        rect: Rect,
+        value: f32,
+        minimum: f32,
+        maximum: f32,
+        enabled: bool,
+    },
+    TextField {
+        rect: Rect,
+        text: String,
+        focused: bool,
+        multiline: bool,
+        caret: u32,
+        enabled: bool,
+    },
+    ScrollView {
+        rect: Rect,
+        offset: f32,
+        content_height: f32,
+        list_view: bool,
+    },
+    ComboBox {
+        rect: Rect,
+        text: String,
+        items: Vec<String>,
+        current_index: i32,
+        enabled: bool,
+    },
+    SpinBox {
+        rect: Rect,
+        text: String,
+        value: f32,
+        minimum: f32,
+        maximum: f32,
+        step: f32,
+        enabled: bool,
+    },
+    Keyboard {
+        rect: Rect,
+        text: String,
+    },
 }
 
 impl DrawCommand {
     fn encode(&self, dst: &mut [u8]) -> Result<(), TransportError> {
-        let (rect, color) = match self {
-            Self::Rect { rect, color } => (*rect, *color),
-            Self::Text { .. } | Self::Control { .. } => {
-                return Err(TransportError::InvalidDrawCommand)
-            }
+        if dst.len() != DRAW_COMMAND_LEN {
+            return Err(TransportError::InvalidDrawCommand);
+        }
+        dst.fill(0);
+        let (tag, rect) = match self {
+            Self::Rect { rect, .. } => (1, *rect),
+            Self::Text { rect, .. } => (2, *rect),
+            Self::Control { rect, .. } => (3, *rect),
+            Self::Slider { rect, .. } => (4, *rect),
+            Self::TextField { rect, .. } => (5, *rect),
+            Self::ScrollView { rect, .. } => (6, *rect),
+            Self::ComboBox { rect, .. } => (8, *rect),
+            Self::SpinBox { rect, .. } => (9, *rect),
+            Self::Keyboard { rect, .. } => (7, *rect),
         };
-        dst[0] = 1;
-        dst[1..4].fill(0);
+        dst[0] = tag;
         dst[4..8].copy_from_slice(&rect.x.to_le_bytes());
         dst[8..12].copy_from_slice(&rect.y.to_le_bytes());
         dst[12..16].copy_from_slice(&rect.width.to_le_bytes());
         dst[16..20].copy_from_slice(&rect.height.to_le_bytes());
-        dst[20..24].copy_from_slice(&u32::from_le_bytes(color).to_le_bytes());
+        match self {
+            Self::Rect { color, .. } => {
+                dst[20..24].copy_from_slice(&u32::from_le_bytes(*color).to_le_bytes())
+            }
+            Self::Text { text, .. } => Self::encode_text(dst, text),
+            Self::Control {
+                kind,
+                text,
+                checked,
+                enabled,
+                ..
+            } => {
+                dst[1] = match kind {
+                    ControlKind::Button => 1,
+                    ControlKind::CheckBox => 2,
+                    ControlKind::Switch => 3,
+                    ControlKind::ComboBox => 4,
+                    ControlKind::SpinBox => 5,
+                };
+                dst[2] = u8::from(*checked) | (u8::from(*enabled) << 1);
+                Self::encode_text(dst, text);
+            }
+            Self::Slider {
+                value,
+                minimum,
+                maximum,
+                enabled,
+                ..
+            } => {
+                Self::encode_f32(dst, 24, *value);
+                Self::encode_f32(dst, 28, *minimum);
+                Self::encode_f32(dst, 32, *maximum);
+                dst[2] = u8::from(*enabled);
+            }
+            Self::TextField {
+                text,
+                focused,
+                multiline,
+                caret,
+                enabled,
+                ..
+            } => {
+                dst[1] =
+                    u8::from(*focused) | (u8::from(*multiline) << 1) | (u8::from(*enabled) << 2);
+                dst[36..40].copy_from_slice(&caret.to_le_bytes());
+                Self::encode_text(dst, text);
+            }
+            Self::ScrollView {
+                offset,
+                content_height,
+                list_view,
+                ..
+            } => {
+                dst[1] = u8::from(*list_view);
+                Self::encode_f32(dst, 24, *offset);
+                Self::encode_f32(dst, 28, *content_height);
+            }
+            Self::ComboBox {
+                text,
+                current_index,
+                enabled,
+                ..
+            } => {
+                dst[1] = u8::from(*enabled);
+                dst[36..40].copy_from_slice(&current_index.to_le_bytes());
+                Self::encode_text(dst, text);
+            }
+            Self::SpinBox {
+                text,
+                value,
+                minimum,
+                maximum,
+                step,
+                enabled,
+                ..
+            } => {
+                dst[1] = u8::from(*enabled);
+                Self::encode_f32(dst, 24, *value);
+                Self::encode_f32(dst, 28, *minimum);
+                Self::encode_f32(dst, 32, *maximum);
+                dst[36..40].copy_from_slice(&step.to_bits().to_le_bytes());
+                Self::encode_text(dst, text);
+            }
+            Self::Keyboard { text, .. } => Self::encode_text(dst, text),
+        }
         Ok(())
     }
 
+    fn encode_f32(dst: &mut [u8], offset: usize, value: f32) {
+        dst[offset..offset + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+    }
+
+    fn encode_text(dst: &mut [u8], text: &str) {
+        let bytes = text.as_bytes();
+        let len = bytes.len().min(dst.len() - 44);
+        dst[40..44].copy_from_slice(&(len as u32).to_le_bytes());
+        dst[44..44 + len].copy_from_slice(&bytes[..len]);
+    }
+
     fn decode(src: &[u8]) -> Result<Self, TransportError> {
-        if src.len() != DRAW_COMMAND_LEN || src[0] != 1 {
+        if src.len() != DRAW_COMMAND_LEN || !(1..=9).contains(&src[0]) {
             return Err(TransportError::InvalidDrawCommand);
         }
         let rect = Rect {
@@ -254,8 +402,79 @@ impl DrawCommand {
             width: u32::from_le_bytes(src[12..16].try_into().unwrap()),
             height: u32::from_le_bytes(src[16..20].try_into().unwrap()),
         };
-        let color = u32::from_le_bytes(src[20..24].try_into().unwrap()).to_le_bytes();
-        Ok(Self::Rect { rect, color })
+        let read_f32 = |offset: usize| {
+            f32::from_bits(u32::from_le_bytes(
+                src[offset..offset + 4].try_into().unwrap(),
+            ))
+        };
+        let text = || {
+            let len = u32::from_le_bytes(src[40..44].try_into().unwrap()) as usize;
+            let len = len.min(src.len() - 44);
+            String::from_utf8_lossy(&src[44..44 + len]).into_owned()
+        };
+        Ok(match src[0] {
+            1 => Self::Rect {
+                rect,
+                color: u32::from_le_bytes(src[20..24].try_into().unwrap()).to_le_bytes(),
+            },
+            2 => Self::Text { rect, text: text() },
+            3 => {
+                let kind = match src[1] {
+                    1 => ControlKind::Button,
+                    2 => ControlKind::CheckBox,
+                    3 => ControlKind::Switch,
+                    4 => ControlKind::ComboBox,
+                    5 => ControlKind::SpinBox,
+                    _ => return Err(TransportError::InvalidDrawCommand),
+                };
+                Self::Control {
+                    rect,
+                    kind,
+                    text: text(),
+                    checked: src[2] & 1 != 0,
+                    enabled: src[2] & 2 != 0,
+                }
+            }
+            4 => Self::Slider {
+                rect,
+                value: read_f32(24),
+                minimum: read_f32(28),
+                maximum: read_f32(32),
+                enabled: src[2] != 0,
+            },
+            5 => Self::TextField {
+                rect,
+                text: text(),
+                focused: src[1] & 1 != 0,
+                multiline: src[1] & 2 != 0,
+                caret: u32::from_le_bytes(src[36..40].try_into().unwrap()),
+                enabled: src[1] & 4 != 0,
+            },
+            6 => Self::ScrollView {
+                rect,
+                offset: read_f32(24),
+                content_height: read_f32(28),
+                list_view: src[1] != 0,
+            },
+            7 => Self::Keyboard { rect, text: text() },
+            8 => Self::ComboBox {
+                rect,
+                text: text(),
+                items: Vec::new(),
+                current_index: i32::from_le_bytes(src[36..40].try_into().unwrap()),
+                enabled: src[1] != 0,
+            },
+            9 => Self::SpinBox {
+                rect,
+                text: text(),
+                value: read_f32(24),
+                minimum: read_f32(28),
+                maximum: read_f32(32),
+                step: read_f32(36),
+                enabled: src[1] != 0,
+            },
+            _ => unreachable!(),
+        })
     }
 }
 
@@ -378,8 +597,16 @@ pub fn validate_draw_list(
     for index in 0..command_count as usize {
         let start = DRAW_LIST_HEADER_LEN + index * DRAW_COMMAND_LEN;
         let command = DrawCommand::decode(&bytes[start..start + DRAW_COMMAND_LEN])?;
-        let DrawCommand::Rect { rect, .. } = command else {
-            return Err(TransportError::InvalidDrawCommand);
+        let rect = match command {
+            DrawCommand::Rect { rect, .. }
+            | DrawCommand::Text { rect, .. }
+            | DrawCommand::Control { rect, .. }
+            | DrawCommand::Slider { rect, .. }
+            | DrawCommand::TextField { rect, .. }
+            | DrawCommand::ScrollView { rect, .. }
+            | DrawCommand::ComboBox { rect, .. }
+            | DrawCommand::SpinBox { rect, .. }
+            | DrawCommand::Keyboard { rect, .. } => rect,
         };
         if rect.width == 0
             || rect.height == 0
@@ -587,12 +814,8 @@ impl DoubleFrameBuffer {
         }
         for index in 0..validated.command_count as usize {
             let start = DRAW_LIST_HEADER_LEN + index * DRAW_COMMAND_LEN;
-            let DrawCommand::Rect { rect, color } =
-                DrawCommand::decode(&draw_list[start..start + DRAW_COMMAND_LEN])?
-            else {
-                return Err(TransportError::InvalidDrawCommand);
-            };
-            fill_rect(&mut slot.bytes, stride, rect, color);
+            let command = DrawCommand::decode(&draw_list[start..start + DRAW_COMMAND_LEN])?;
+            rasterize_command(&mut slot.bytes, stride, command);
         }
         Ok(())
     }
@@ -694,6 +917,276 @@ fn fill_rect(dst: &mut [u8], stride: u32, rect: Rect, color: [u8; 4]) {
         let start = y as usize * stride as usize + rect.x as usize * 4;
         for pixel in dst[start..start + rect.width as usize * 4].chunks_exact_mut(4) {
             pixel.copy_from_slice(&color);
+        }
+    }
+}
+fn stroke_rect(dst: &mut [u8], stride: u32, rect: Rect, color: [u8; 4], thickness: u32) {
+    let thickness = thickness
+        .min(rect.width.min(rect.height).saturating_div(2).max(1))
+        .max(1);
+    fill_rect(
+        dst,
+        stride,
+        Rect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: thickness,
+        },
+        color,
+    );
+    fill_rect(
+        dst,
+        stride,
+        Rect {
+            x: rect.x,
+            y: rect.bottom().saturating_sub(thickness),
+            width: rect.width,
+            height: thickness,
+        },
+        color,
+    );
+    fill_rect(
+        dst,
+        stride,
+        Rect {
+            x: rect.x,
+            y: rect.y,
+            width: thickness,
+            height: rect.height,
+        },
+        color,
+    );
+    fill_rect(
+        dst,
+        stride,
+        Rect {
+            x: rect.right().saturating_sub(thickness),
+            y: rect.y,
+            width: thickness,
+            height: rect.height,
+        },
+        color,
+    );
+}
+
+fn rasterize_command(dst: &mut [u8], stride: u32, command: DrawCommand) {
+    match command {
+        DrawCommand::Rect { rect, color } => fill_rect(dst, stride, rect, color),
+        DrawCommand::Text { rect, .. } => {
+            stroke_rect(dst, stride, rect, [220, 230, 240, 255], 1);
+        }
+        DrawCommand::Control {
+            rect,
+            checked,
+            enabled,
+            ..
+        } => {
+            let color = if !enabled {
+                [90, 90, 90, 255]
+            } else if checked {
+                [45, 150, 220, 255]
+            } else {
+                [90, 120, 150, 255]
+            };
+            fill_rect(dst, stride, rect, color);
+            stroke_rect(dst, stride, rect, [220, 235, 245, 255], 1);
+        }
+        DrawCommand::Slider {
+            rect,
+            value,
+            minimum,
+            maximum,
+            enabled,
+        } => {
+            let track_y = rect.y + rect.height / 2;
+            let track = Rect {
+                x: rect.x,
+                y: track_y.saturating_sub(2),
+                width: rect.width,
+                height: 4.min(rect.height),
+            };
+            fill_rect(
+                dst,
+                stride,
+                track,
+                if enabled {
+                    [90, 110, 130, 255]
+                } else {
+                    [70, 70, 70, 255]
+                },
+            );
+            let ratio = if maximum > minimum {
+                ((value - minimum) / (maximum - minimum)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let thumb_w = rect.height.min(rect.width).max(4);
+            let thumb_x =
+                rect.x + ((rect.width.saturating_sub(thumb_w)) as f32 * ratio).round() as u32;
+            fill_rect(
+                dst,
+                stride,
+                Rect {
+                    x: thumb_x,
+                    y: rect.y,
+                    width: thumb_w,
+                    height: rect.height,
+                },
+                if enabled {
+                    [245, 175, 55, 255]
+                } else {
+                    [100, 100, 100, 255]
+                },
+            );
+        }
+        DrawCommand::TextField {
+            rect,
+            focused,
+            enabled,
+            caret,
+            ..
+        } => {
+            let color = if !enabled {
+                [80, 80, 80, 255]
+            } else if focused {
+                [70, 130, 200, 255]
+            } else {
+                [120, 140, 160, 255]
+            };
+            stroke_rect(dst, stride, rect, color, 2);
+            if focused && rect.width > 4 {
+                let x = rect.x + 2 + (caret % rect.width.saturating_sub(2));
+                fill_rect(
+                    dst,
+                    stride,
+                    Rect {
+                        x,
+                        y: rect.y + 2,
+                        width: 2,
+                        height: rect.height.saturating_sub(4),
+                    },
+                    [255, 255, 255, 255],
+                );
+            }
+        }
+        DrawCommand::ScrollView {
+            rect,
+            offset,
+            content_height,
+            list_view,
+        } => {
+            stroke_rect(
+                dst,
+                stride,
+                rect,
+                if list_view {
+                    [120, 190, 240, 255]
+                } else {
+                    [100, 150, 190, 255]
+                },
+                2,
+            );
+            if content_height > rect.height as f32 {
+                let thumb_h =
+                    ((rect.height as f32 * rect.height as f32) / content_height).max(4.0) as u32;
+                let max_offset = (content_height - rect.height as f32).max(1.0);
+                let thumb_y = rect.y
+                    + ((rect.height.saturating_sub(thumb_h)) as f32
+                        * (offset / max_offset).clamp(0.0, 1.0))
+                    .round() as u32;
+                fill_rect(
+                    dst,
+                    stride,
+                    Rect {
+                        x: rect.right().saturating_sub(5),
+                        y: thumb_y,
+                        width: 4.min(rect.width),
+                        height: thumb_h.min(rect.height),
+                    },
+                    [210, 210, 220, 255],
+                );
+            }
+        }
+        DrawCommand::ComboBox {
+            rect,
+            current_index,
+            enabled,
+            ..
+        } => {
+            let color = if enabled {
+                [80, 145, 195, 255]
+            } else {
+                [80, 80, 80, 255]
+            };
+            fill_rect(dst, stride, rect, color);
+            stroke_rect(dst, stride, rect, [230, 240, 250, 255], 1);
+            let marker = rect.x + 4 + (current_index.max(0) as u32 % rect.width.max(1));
+            fill_rect(
+                dst,
+                stride,
+                Rect {
+                    x: marker.min(rect.right().saturating_sub(2)),
+                    y: rect.y + 2,
+                    width: 2,
+                    height: rect.height.saturating_sub(4),
+                },
+                [255, 255, 255, 255],
+            );
+        }
+        DrawCommand::SpinBox {
+            rect,
+            value,
+            minimum,
+            maximum,
+            enabled,
+            ..
+        } => {
+            let color = if enabled {
+                [95, 145, 185, 255]
+            } else {
+                [80, 80, 80, 255]
+            };
+            fill_rect(dst, stride, rect, color);
+            stroke_rect(dst, stride, rect, [230, 240, 250, 255], 1);
+            let ratio = if maximum > minimum {
+                ((value - minimum) / (maximum - minimum)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let marker = rect.x + ((rect.width.saturating_sub(3)) as f32 * ratio).round() as u32;
+            fill_rect(
+                dst,
+                stride,
+                Rect {
+                    x: marker.min(rect.right().saturating_sub(2)),
+                    y: rect.y + 2,
+                    width: 2,
+                    height: rect.height.saturating_sub(4),
+                },
+                [255, 255, 255, 255],
+            );
+        }
+        DrawCommand::Keyboard { rect, .. } => {
+            fill_rect(dst, stride, rect, [25, 30, 38, 240]);
+            let key_w = (rect.width / 10).max(1);
+            let key_h = (rect.height / 3).max(1);
+            for row in 0..3 {
+                for col in 0..10 {
+                    stroke_rect(
+                        dst,
+                        stride,
+                        Rect {
+                            x: rect.x + col * key_w,
+                            y: rect.y + row * key_h,
+                            width: key_w.saturating_sub(2),
+                            height: key_h.saturating_sub(2),
+                        },
+                        [180, 190, 205, 255],
+                        1,
+                    );
+                }
+            }
         }
     }
 }
@@ -938,6 +1431,107 @@ mod tests {
             &pixels[64 + 8..64 + 24],
             &[1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255]
         );
+        pool.release(frame).unwrap();
+    }
+
+    #[test]
+    fn typed_commands_round_trip_and_rasterize() {
+        let mut bytes = vec![0; 8 * 1024];
+        let commands = vec![
+            DrawCommand::Slider {
+                rect: Rect {
+                    x: 1,
+                    y: 1,
+                    width: 8,
+                    height: 3,
+                },
+                value: 75.0,
+                minimum: 0.0,
+                maximum: 100.0,
+                enabled: true,
+            },
+            DrawCommand::TextField {
+                rect: Rect {
+                    x: 1,
+                    y: 5,
+                    width: 8,
+                    height: 2,
+                },
+                text: "abc".into(),
+                focused: true,
+                multiline: false,
+                caret: 2,
+                enabled: true,
+            },
+            DrawCommand::ScrollView {
+                rect: Rect {
+                    x: 10,
+                    y: 1,
+                    width: 5,
+                    height: 6,
+                },
+                offset: 3.0,
+                content_height: 12.0,
+                list_view: true,
+            },
+            DrawCommand::ComboBox {
+                rect: Rect {
+                    x: 1,
+                    y: 8,
+                    width: 8,
+                    height: 3,
+                },
+                text: "one".into(),
+                items: vec!["one".into(), "two".into()],
+                current_index: 1,
+                enabled: true,
+            },
+            DrawCommand::SpinBox {
+                rect: Rect {
+                    x: 10,
+                    y: 8,
+                    width: 5,
+                    height: 3,
+                },
+                text: "2".into(),
+                value: 2.0,
+                minimum: 0.0,
+                maximum: 4.0,
+                step: 1.0,
+                enabled: true,
+            },
+            DrawCommand::Keyboard {
+                rect: Rect {
+                    x: 0,
+                    y: 12,
+                    width: 16,
+                    height: 4,
+                },
+                text: "a b".into(),
+            },
+        ];
+        let length = write_draw_list(&mut bytes, &commands, DirtyRegion::full()).unwrap();
+        let descriptor = MemoryDescriptor {
+            width: 16,
+            height: 16,
+            framebuffer_stride: 64,
+            framebuffer_count: 2,
+            memory_len: 64 * 1024,
+            draw_list_offset: 0,
+            draw_list_capacity: 8 * 1024,
+            framebuffer_offset: 8 * 1024,
+            protocol_version: PROTOCOL_VERSION,
+            format: FORMAT_PREMULTIPLIED_RGBA8,
+        };
+        let validated = validate_draw_list(&bytes[..length], descriptor).unwrap();
+        assert_eq!(validated.command_count, commands.len() as u16);
+        let mut pool = DoubleFrameBuffer::new(16, 16, 64).unwrap();
+        let target = pool.acquire_render_target().unwrap();
+        pool.rasterize(target, &bytes[..length], validated).unwrap();
+        let ready = pool.submit(target, 1, DirtyRegion::full()).unwrap();
+        let frame = pool.acquire_ready().unwrap();
+        assert_eq!(frame.frame_id, ready.frame_id);
+        assert!(pool.pixels(frame).unwrap().iter().any(|byte| *byte != 0));
         pool.release(frame).unwrap();
     }
 

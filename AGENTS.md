@@ -53,12 +53,16 @@ A change that is small and works well on one setup can break another one. Keep t
   `sleep 10`, `screenshot <file>.png`, and `tap <x> <y>`.
 - A TCP `connected` line is not sufficient. Consider DHU connected only when a screenshot
   succeeds and shows the AA video/UI; `Don't have video focus` or a missing/blank screenshot
-  means the session is not ready.
+  means the session is not ready. DHU startup can fail on the first launch; after the
+  first failed launch, close DHU and launch the exact command one more time before
+  escalating or changing the AA/renderer state.
 - If DHU still has no video after the head-unit server restart, reset aa-proxy before retrying:
   `ssh root@192.168.1.166 'killall aa; rm -f /var/run/aa.pid; /etc/init.d/S93aa-proxy-rs start'`.
 - Direct-MD test chain must remain:
   Mac `TCP:5279` (socat) -> `127.0.0.1:5278` -> ADB forward -> emulator `5277`;
   do not open a second socat when `5279` is already listening.
+- Workers must report/escalate to the coordinator after this full recovery sequence if DHU still
+  cannot produce a valid UI screenshot; do not silently mark DHU validation complete.
 
 ## Code style
 

@@ -75,9 +75,8 @@ pub struct UiPointerEvent {
     pub display_x: u32,
     pub display_y: u32,
 }
-/// Native keyboard rendering is not part of the transport host; keyboard policy stays
-/// guest-owned and therefore has no local host surface.
-pub(crate) const KEYBOARD_HEIGHT: f32 = 0.0;
+/// Height of the optional guest text-input keyboard overlay.
+pub(crate) const KEYBOARD_HEIGHT: f32 = 96.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiDebugInfo {
@@ -322,6 +321,9 @@ pub struct WasmUiEngine {
     transport_layout: RefCell<Option<crate::ui_layout::LayoutTree>>,
     transport_state_key: Cell<u64>,
     pointer_target: RefCell<Option<(String, crate::ui_layout::LayoutElement)>>,
+    pointer_start_y: Cell<f32>,
+    pointer_start_value: Cell<f32>,
+    pointer_current_value: Cell<f32>,
     widget_events: RefCell<Vec<UiWidgetEvent>>,
     render_start_logged: bool,
     render_frame_logged: bool,
@@ -372,6 +374,22 @@ fn transport_layout_key(layout: &crate::ui_layout::LayoutTree, output: (usize, u
         node.properties.visible.hash(&mut hasher);
         node.properties.enabled.hash(&mut hasher);
         node.properties.checked.hash(&mut hasher);
+        node.properties.focused.hash(&mut hasher);
+        node.properties.minimum.map(f32::to_bits).hash(&mut hasher);
+        node.properties.maximum.map(f32::to_bits).hash(&mut hasher);
+        node.properties.step.map(f32::to_bits).hash(&mut hasher);
+        node.properties.current_index.hash(&mut hasher);
+        node.properties.items.hash(&mut hasher);
+        node.properties.multiline.hash(&mut hasher);
+        node.properties.caret.hash(&mut hasher);
+        node.properties
+            .scroll_offset
+            .map(f32::to_bits)
+            .hash(&mut hasher);
+        node.properties
+            .content_height
+            .map(f32::to_bits)
+            .hash(&mut hasher);
         node.properties.value.map(f32::to_bits).hash(&mut hasher);
     }
     hasher.finish()
@@ -383,18 +401,22 @@ fn minimal_transport_commands(
 ) -> Option<Vec<DrawCommand>> {
     let snapshot = layout.layout((output.0 as usize, output.1 as usize));
     let mut commands = Vec::new();
-    for placement in snapshot.placements {
+    for placement in &snapshot.placements {
         if !placement.properties.visible.unwrap_or(true)
             || placement.rect.width <= 0.0
             || placement.rect.height <= 0.0
         {
             continue;
         }
+        let visible_rect = placement
+            .clip
+            .and_then(|clip| placement.rect.intersection(clip))
+            .unwrap_or(placement.rect);
         let rect = TransportRect {
-            x: placement.rect.left.max(0.0).floor() as u32,
-            y: placement.rect.top.max(0.0).floor() as u32,
-            width: placement.rect.width.floor() as u32,
-            height: placement.rect.height.floor() as u32,
+            x: visible_rect.left.max(0.0).floor() as u32,
+            y: visible_rect.top.max(0.0).floor() as u32,
+            width: visible_rect.width.floor() as u32,
+            height: visible_rect.height.floor() as u32,
         };
         if rect.width == 0 || rect.height == 0 {
             continue;
@@ -435,19 +457,126 @@ fn minimal_transport_commands(
                     enabled: placement.properties.enabled.unwrap_or(true),
                 });
             }
-            // The current renderer ABI has no command for these nodes. Omit only
-            // the unsupported node; supported siblings still produce a frame.
+            crate::ui_layout::LayoutElement::ComboBox => {
+                commands.push(DrawCommand::ComboBox {
+                    rect,
+                    text,
+                    items: placement.properties.items.clone(),
+                    current_index: placement.properties.current_index.unwrap_or(0),
+                    enabled: placement.properties.enabled.unwrap_or(true),
+                });
+            }
+            crate::ui_layout::LayoutElement::SpinBox => {
+                commands.push(DrawCommand::SpinBox {
+                    rect,
+                    text,
+                    value: placement.properties.value.unwrap_or(0.0),
+                    minimum: placement.properties.minimum.unwrap_or(0.0),
+                    maximum: placement.properties.maximum.unwrap_or(100.0),
+                    step: placement.properties.step.unwrap_or(1.0),
+                    enabled: placement.properties.enabled.unwrap_or(true),
+                });
+            }
+            crate::ui_layout::LayoutElement::Slider => {
+                commands.push(DrawCommand::Slider {
+                    rect,
+                    value: placement.properties.value.unwrap_or(0.0),
+                    minimum: placement.properties.minimum.unwrap_or(0.0),
+                    maximum: placement.properties.maximum.unwrap_or(100.0),
+                    enabled: placement.properties.enabled.unwrap_or(true),
+                });
+            }
+            crate::ui_layout::LayoutElement::LineEdit
+            | crate::ui_layout::LayoutElement::TextEdit => {
+                commands.push(DrawCommand::TextField {
+                    rect,
+                    text,
+                    focused: placement.properties.focused.unwrap_or(false),
+                    multiline: placement
+                        .properties
+                        .multiline
+                        .unwrap_or(placement.element == crate::ui_layout::LayoutElement::TextEdit),
+                    caret: placement.properties.caret.unwrap_or(0),
+                    enabled: placement.properties.enabled.unwrap_or(true),
+                });
+            }
+            crate::ui_layout::LayoutElement::ScrollView
+            | crate::ui_layout::LayoutElement::ListView => {
+                commands.push(DrawCommand::ScrollView {
+                    rect,
+                    offset: placement.properties.scroll_offset.unwrap_or(0.0),
+                    content_height: placement
+                        .properties
+                        .content_height
+                        .unwrap_or_else(|| scroll_content_height(layout, &snapshot, placement)),
+                    list_view: placement.element == crate::ui_layout::LayoutElement::ListView,
+                });
+            }
             _ => {}
         }
     }
+    if snapshot.placements.iter().any(|placement| {
+        matches!(
+            placement.element,
+            crate::ui_layout::LayoutElement::LineEdit | crate::ui_layout::LayoutElement::TextEdit
+        ) && placement.properties.focused.unwrap_or(false)
+    }) {
+        commands.push(DrawCommand::Keyboard {
+            rect: TransportRect {
+                x: 0,
+                y: output.1.saturating_sub(KEYBOARD_HEIGHT as u32),
+                width: output.0,
+                height: KEYBOARD_HEIGHT.min(output.1 as f32) as u32,
+            },
+            text: "Q W E R T Y U I O P  A S D F G H J K L  Z X C V B N M  SPACE".into(),
+        });
+    }
     Some(commands)
+}
+
+fn scroll_content_height(
+    layout: &crate::ui_layout::LayoutTree,
+    snapshot: &crate::ui_layout::LayoutSnapshot,
+    scroll: &crate::ui_layout::LayoutPlacement,
+) -> f32 {
+    let mut max_bottom = scroll.rect.top + scroll.rect.height;
+    for child in &snapshot.placements {
+        let mut parent = layout
+            .nodes()
+            .iter()
+            .find(|node| node.id == child.id)
+            .and_then(|node| node.parent.as_deref());
+        let mut descendant = false;
+        while let Some(parent_id) = parent {
+            if parent_id == scroll.id {
+                descendant = true;
+                break;
+            }
+            parent = layout
+                .nodes()
+                .iter()
+                .find(|node| node.id == parent_id)
+                .and_then(|node| node.parent.as_deref());
+        }
+        if descendant {
+            max_bottom = max_bottom.max(child.rect.top + child.rect.height);
+        }
+    }
+    (max_bottom - scroll.rect.top + scroll.properties.scroll_offset.unwrap_or(0.0))
+        .max(scroll.rect.height)
 }
 
 fn draw_command_rect(command: &DrawCommand) -> TransportRect {
     match command {
         DrawCommand::Rect { rect, .. }
         | DrawCommand::Text { rect, .. }
-        | DrawCommand::Control { rect, .. } => *rect,
+        | DrawCommand::Control { rect, .. }
+        | DrawCommand::Slider { rect, .. }
+        | DrawCommand::TextField { rect, .. }
+        | DrawCommand::ScrollView { rect, .. }
+        | DrawCommand::ComboBox { rect, .. }
+        | DrawCommand::SpinBox { rect, .. }
+        | DrawCommand::Keyboard { rect, .. } => *rect,
     }
 }
 
@@ -515,6 +644,9 @@ impl WasmUiEngine {
             transport_layout: RefCell::new(None),
             transport_state_key: Cell::new(0),
             pointer_target: RefCell::new(None),
+            pointer_start_y: Cell::new(0.0),
+            pointer_start_value: Cell::new(0.0),
+            pointer_current_value: Cell::new(0.0),
             widget_events: RefCell::new(Vec::new()),
             render_start_logged: false,
             render_frame_logged: false,
@@ -729,19 +861,70 @@ impl WasmUiEngine {
         };
         match event.action {
             UiPointerAction::Down => {
-                let target = layout
-                    .layout((self.width as usize, self.height as usize))
-                    .hit_test_placement(event.x, event.y)
-                    .filter(|placement| {
-                        placement.pointer_policy != crate::ui_layout::PointerPolicy::PassThrough
-                    })
-                    .map(|placement| (placement.id.clone(), placement.element));
+                let snapshot = layout.layout((self.width as usize, self.height as usize));
+                let target = if self.keyboard_visible()
+                    && event.y >= self.height as f32 - KEYBOARD_HEIGHT.min(self.height as f32)
+                {
+                    Some((
+                        "__keyboard__".to_string(),
+                        crate::ui_layout::LayoutElement::Text,
+                    ))
+                } else {
+                    snapshot
+                        .hit_test_placement(event.x, event.y)
+                        .filter(|placement| {
+                            placement.pointer_policy != crate::ui_layout::PointerPolicy::PassThrough
+                        })
+                        .map(|placement| {
+                            let mut id = placement.id.clone();
+                            let mut element = placement.element;
+                            let mut parent = layout
+                                .nodes()
+                                .iter()
+                                .find(|node| node.id == id)
+                                .and_then(|node| node.parent.clone());
+                            while let Some(parent_id) = parent {
+                                let Some(parent_node) =
+                                    layout.nodes().iter().find(|node| node.id == parent_id)
+                                else {
+                                    break;
+                                };
+                                if matches!(
+                                    parent_node.element,
+                                    crate::ui_layout::LayoutElement::ScrollView
+                                        | crate::ui_layout::LayoutElement::ListView
+                                ) {
+                                    id = parent_node.id.clone();
+                                    element = parent_node.element;
+                                    break;
+                                }
+                                parent = parent_node.parent.clone();
+                            }
+                            (id, element)
+                        })
+                };
+                if let Some((id, _)) = &target {
+                    if let Some(placement) = snapshot
+                        .placements
+                        .iter()
+                        .find(|placement| placement.id == *id)
+                    {
+                        self.pointer_start_value.set(
+                            placement
+                                .properties
+                                .value
+                                .or(placement.properties.scroll_offset)
+                                .unwrap_or(0.0),
+                        );
+                        self.pointer_current_value
+                            .set(self.pointer_start_value.get());
+                    }
+                }
+                self.pointer_start_y.set(event.y);
                 *self.pointer_target.borrow_mut() = target;
             }
-            UiPointerAction::Move => {}
-            UiPointerAction::Up => {
-                let target = self.pointer_target.borrow_mut().take();
-                let Some((id, element)) = target else {
+            UiPointerAction::Move => {
+                let Some((id, element)) = self.pointer_target.borrow().clone() else {
                     return;
                 };
                 let snapshot = layout.layout((self.width as usize, self.height as usize));
@@ -752,20 +935,139 @@ impl WasmUiEngine {
                 else {
                     return;
                 };
-                let event = match element {
-                    crate::ui_layout::LayoutElement::Button => Some("clicked"),
-                    crate::ui_layout::LayoutElement::CheckBox
-                    | crate::ui_layout::LayoutElement::Switch => Some("toggled"),
-                    _ => None,
+                let value = match element {
+                    crate::ui_layout::LayoutElement::Slider => {
+                        let minimum = placement.properties.minimum.unwrap_or(0.0);
+                        let maximum = placement.properties.maximum.unwrap_or(100.0);
+                        let span = placement.rect.width.max(1.0);
+                        let raw = minimum
+                            + ((event.x - placement.rect.left) / span).clamp(0.0, 1.0)
+                                * (maximum - minimum);
+                        let step = placement.properties.step.unwrap_or(0.0);
+                        if step > 0.0 {
+                            minimum + ((raw - minimum) / step).round() * step
+                        } else {
+                            raw
+                        }
+                    }
+                    crate::ui_layout::LayoutElement::ScrollView
+                    | crate::ui_layout::LayoutElement::ListView => {
+                        let max_offset =
+                            (placement.properties.content_height.unwrap_or_else(|| {
+                                scroll_content_height(layout, &snapshot, placement)
+                            }) - placement.rect.height)
+                                .max(0.0);
+                        (self.pointer_start_value.get() + self.pointer_start_y.get() - event.y)
+                            .clamp(0.0, max_offset)
+                    }
+                    _ => return,
                 };
-                let Some(event_name) = event else {
+                self.pointer_current_value.set(value);
+                self.widget_events.borrow_mut().push(UiWidgetEvent {
+                    id,
+                    event: if matches!(element, crate::ui_layout::LayoutElement::Slider) {
+                        "changed"
+                    } else {
+                        "scrolled"
+                    }
+                    .into(),
+                    text: String::new(),
+                    value,
+                    checked: false,
+                });
+            }
+            UiPointerAction::Up => {
+                let target = self.pointer_target.borrow_mut().take();
+                let Some((id, element)) = target else {
                     return;
+                };
+                if id == "__keyboard__" {
+                    let key = if event.x < self.width as f32 * 0.12 {
+                        " "
+                    } else {
+                        "a"
+                    };
+                    if let Some(field_id) = layout
+                        .layout((self.width as usize, self.height as usize))
+                        .placements
+                        .into_iter()
+                        .find(|placement| {
+                            matches!(
+                                placement.element,
+                                crate::ui_layout::LayoutElement::LineEdit
+                                    | crate::ui_layout::LayoutElement::TextEdit
+                            ) && placement.properties.focused.unwrap_or(false)
+                        })
+                        .map(|placement| placement.id)
+                    {
+                        self.widget_events.borrow_mut().push(UiWidgetEvent {
+                            id: field_id,
+                            event: "text-input".into(),
+                            text: key.into(),
+                            value: 0.0,
+                            checked: false,
+                        });
+                    }
+                    return;
+                }
+                let snapshot = layout.layout((self.width as usize, self.height as usize));
+                let Some(placement) = snapshot
+                    .placements
+                    .iter()
+                    .find(|placement| placement.id == id)
+                else {
+                    return;
+                };
+                let (event_name, value) = match element {
+                    crate::ui_layout::LayoutElement::Button => {
+                        ("clicked", placement.properties.value.unwrap_or(0.0))
+                    }
+                    crate::ui_layout::LayoutElement::CheckBox
+                    | crate::ui_layout::LayoutElement::Switch => {
+                        ("toggled", placement.properties.value.unwrap_or(0.0))
+                    }
+                    crate::ui_layout::LayoutElement::ComboBox => {
+                        let count = placement.properties.items.len() as i32;
+                        let current = placement.properties.current_index.unwrap_or(0);
+                        (
+                            "changed",
+                            if count > 0 {
+                                ((current + 1).rem_euclid(count)) as f32
+                            } else {
+                                current as f32
+                            },
+                        )
+                    }
+                    crate::ui_layout::LayoutElement::SpinBox => {
+                        let minimum = placement.properties.minimum.unwrap_or(f32::MIN);
+                        let maximum = placement.properties.maximum.unwrap_or(f32::MAX);
+                        let step = placement
+                            .properties
+                            .step
+                            .unwrap_or(1.0)
+                            .abs()
+                            .max(f32::EPSILON);
+                        let current = placement.properties.value.unwrap_or(minimum);
+                        ("changed", (current + step).clamp(minimum, maximum))
+                    }
+                    crate::ui_layout::LayoutElement::Slider => {
+                        ("changed", self.pointer_current_value.get())
+                    }
+                    crate::ui_layout::LayoutElement::LineEdit
+                    | crate::ui_layout::LayoutElement::TextEdit => {
+                        ("focused", placement.properties.value.unwrap_or(0.0))
+                    }
+                    crate::ui_layout::LayoutElement::ScrollView
+                    | crate::ui_layout::LayoutElement::ListView => {
+                        ("scrolled", self.pointer_current_value.get())
+                    }
+                    _ => return,
                 };
                 self.widget_events.borrow_mut().push(UiWidgetEvent {
                     id,
                     event: event_name.into(),
                     text: String::new(),
-                    value: placement.properties.value.unwrap_or(0.0),
+                    value,
                     checked: !placement.properties.checked.unwrap_or(false),
                 });
             }
@@ -773,7 +1075,18 @@ impl WasmUiEngine {
     }
 
     pub fn keyboard_visible(&self) -> bool {
-        false
+        self.transport_layout
+            .borrow()
+            .as_ref()
+            .is_some_and(|layout| {
+                layout.nodes().iter().any(|node| {
+                    matches!(
+                        node.element,
+                        crate::ui_layout::LayoutElement::LineEdit
+                            | crate::ui_layout::LayoutElement::TextEdit
+                    ) && node.properties.focused.unwrap_or(false)
+                })
+            })
     }
 
     pub fn drain_widget_events(&self) -> Vec<UiWidgetEvent> {
@@ -806,6 +1119,9 @@ impl WasmUiEngine {
         self.transport_layout.borrow_mut().take();
         self.transport_state_key.set(0);
         self.pointer_target.borrow_mut().take();
+        self.pointer_start_y.set(0.0);
+        self.pointer_start_value.set(0.0);
+        self.pointer_current_value.set(0.0);
         self.widget_events.borrow_mut().clear();
         self.render_start_logged = false;
         self.render_frame_logged = false;
@@ -911,6 +1227,108 @@ mod tests {
             WasmUiEngine::new(100, 0),
             Err(UiError::InvalidSize)
         ));
+    }
+
+    #[test]
+    fn interactive_widgets_route_slider_scroll_focus_and_keyboard() {
+        let mut engine = WasmUiEngine::new(32, 32).expect("create engine");
+        let slider = LayoutNode {
+            id: "slider".into(),
+            parent: Some("root".into()),
+            order: 0,
+            element: LayoutElement::Slider,
+            preferred_width: Some(32.0),
+            preferred_height: Some(8.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 1,
+            text: None,
+            properties: crate::ui_layout::LayoutProperties {
+                value: Some(10.0),
+                minimum: Some(0.0),
+                maximum: Some(100.0),
+                ..Default::default()
+            },
+        };
+        let scroll = LayoutNode {
+            id: "scroll".into(),
+            parent: Some("root".into()),
+            order: 1,
+            element: LayoutElement::ScrollView,
+            preferred_width: Some(32.0),
+            preferred_height: Some(16.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 1,
+            text: None,
+            properties: crate::ui_layout::LayoutProperties {
+                content_height: Some(48.0),
+                ..Default::default()
+            },
+        };
+        let row = LayoutNode {
+            id: "row".into(),
+            parent: Some("scroll".into()),
+            order: 0,
+            element: LayoutElement::Text,
+            preferred_width: Some(32.0),
+            preferred_height: Some(48.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: false,
+            z_index: 0,
+            text: Some("content".into()),
+            properties: Default::default(),
+        };
+        let field = LayoutNode {
+            id: "field".into(),
+            parent: Some("root".into()),
+            order: 2,
+            element: LayoutElement::LineEdit,
+            preferred_width: Some(32.0),
+            preferred_height: Some(8.0),
+            horizontal_stretch: 0.0,
+            vertical_stretch: 0.0,
+            interactive: true,
+            z_index: 2,
+            text: Some("edit".into()),
+            properties: crate::ui_layout::LayoutProperties {
+                focused: Some(true),
+                ..Default::default()
+            },
+        };
+        let layout = LayoutTree::new(vec![LayoutNode::window("root"), slider, scroll, row, field])
+            .expect("valid interactive layout");
+        engine.set_layout(&layout, (32, 32));
+        let event = |x, y, action| UiPointerEvent {
+            x,
+            y,
+            action,
+            panel_x: 0.0,
+            panel_y: 0.0,
+            raw_x: 0,
+            raw_y: 0,
+            display_x: 0,
+            display_y: 0,
+        };
+        engine.dispatch_pointer(&event(24.0, 4.0, UiPointerAction::Down));
+        engine.dispatch_pointer(&event(24.0, 4.0, UiPointerAction::Move));
+        assert!(engine
+            .drain_widget_events()
+            .iter()
+            .any(|event| event.id == "slider" && event.event == "changed" && event.value > 50.0));
+        engine.dispatch_pointer(&event(4.0, 12.0, UiPointerAction::Down));
+        engine.dispatch_pointer(&event(4.0, 2.0, UiPointerAction::Move));
+        assert!(engine
+            .drain_widget_events()
+            .iter()
+            .any(|event| event.id == "scroll" && event.event == "scrolled" && event.value > 0.0));
+        assert!(engine.keyboard_visible());
+        assert!(engine
+            .with_rendered_frame(|frame| frame.rgba(0, 31)[3] > 0)
+            .unwrap_or(false));
     }
 
     #[test]

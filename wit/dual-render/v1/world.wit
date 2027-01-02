@@ -52,6 +52,8 @@ interface protocol {
         button,
         check-box,
         switch,
+        combo-box,
+        spin-box,
     }
 
     record control-command {
@@ -62,10 +64,63 @@ interface protocol {
         enabled: bool,
     }
 
+    record slider-command {
+        rect: rect,
+        value: f32,
+        minimum: f32,
+        maximum: f32,
+        enabled: bool,
+    }
+
+    record text-field-command {
+        rect: rect,
+        text: string,
+        focused: bool,
+        multiline: bool,
+        caret: u32,
+        enabled: bool,
+    }
+
+    record scroll-command {
+        rect: rect,
+        offset: f32,
+        content-height: f32,
+        list-view: bool,
+    }
+
+    record combo-box-command {
+        rect: rect,
+        text: string,
+        items: list<string>,
+        current-index: s32,
+        enabled: bool,
+    }
+
+    record spin-box-command {
+        rect: rect,
+        text: string,
+        value: f32,
+        minimum: f32,
+        maximum: f32,
+        step: f32,
+        enabled: bool,
+    }
+
+    record keyboard-command {
+        rect: rect,
+        text: string,
+    }
+
     variant draw-command {
         rect(rect),
         text(text-command),
         control(control-command),
+        slider(slider-command),
+        text-field(text-field-command),
+        scroll(scroll-command),
+        combo-box(combo-box-command),
+        spin-box(spin-box-command),
+        keyboard(keyboard-command),
     }
 
     record dirty-rect {

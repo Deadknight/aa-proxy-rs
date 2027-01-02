@@ -398,6 +398,15 @@ fn apply_property(properties: &mut LayoutProperties, property: WitProperty) {
         ("current-index", WitPropertyValue::Integer(value)) => {
             properties.current_index = Some(value)
         }
+        ("focused", WitPropertyValue::Boolean(value)) => properties.focused = Some(value),
+        ("multiline", WitPropertyValue::Boolean(value)) => properties.multiline = Some(value),
+        ("caret", WitPropertyValue::Integer(value)) => properties.caret = Some(value.max(0) as u32),
+        ("scroll-offset", WitPropertyValue::Number(value)) => {
+            properties.scroll_offset = Some(value)
+        }
+        ("content-height", WitPropertyValue::Number(value)) => {
+            properties.content_height = Some(value)
+        }
         ("items", WitPropertyValue::Strings(value)) => properties.items = value,
         ("path-commands", WitPropertyValue::Text(value)) => properties.path_commands = Some(value),
         ("image-asset", WitPropertyValue::Text(value)) => properties.image_asset = Some(value),

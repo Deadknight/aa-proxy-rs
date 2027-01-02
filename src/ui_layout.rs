@@ -62,6 +62,11 @@ pub struct LayoutProperties {
     pub maximum: Option<f32>,
     pub step: Option<f32>,
     pub current_index: Option<i32>,
+    pub focused: Option<bool>,
+    pub multiline: Option<bool>,
+    pub caret: Option<u32>,
+    pub scroll_offset: Option<f32>,
+    pub content_height: Option<f32>,
     pub items: Vec<String>,
     pub path_commands: Option<String>,
     /// Host-validated guest asset id used by an Image node.
@@ -145,6 +150,19 @@ impl LayoutRect {
     pub fn contains(self, x: f32, y: f32) -> bool {
         x >= self.left && y >= self.top && x < self.left + self.width && y < self.top + self.height
     }
+
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let left = self.left.max(other.left);
+        let top = self.top.max(other.top);
+        let right = (self.left + self.width).min(other.left + other.width);
+        let bottom = (self.top + self.height).min(other.top + other.height);
+        (right > left && bottom > top).then_some(Self {
+            left,
+            top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +170,7 @@ pub struct LayoutPlacement {
     pub id: String,
     pub element: LayoutElement,
     pub rect: LayoutRect,
+    pub clip: Option<LayoutRect>,
     pub interactive: bool,
     pub pointer_policy: PointerPolicy,
     pub z_index: i32,
@@ -174,6 +193,7 @@ impl LayoutSnapshot {
             .filter(|placement| {
                 placement.pointer_policy != PointerPolicy::PassThrough
                     && placement.rect.contains(x, y)
+                    && placement.clip.is_none_or(|clip| clip.contains(x, y))
             })
             .max_by_key(|placement| placement.z_index)
     }
@@ -296,6 +316,7 @@ impl LayoutTree {
         };
         let mut placements = Vec::with_capacity(self.nodes.len());
         self.layout_node(self.root(), root, &children, &mut placements);
+        self.apply_scroll_layout(&mut placements);
         LayoutSnapshot { root, placements }
     }
 
@@ -310,6 +331,7 @@ impl LayoutTree {
             id: node.id.clone(),
             element: node.element,
             rect,
+            clip: None,
             interactive: node.interactive,
             pointer_policy: node.pointer_policy(),
             z_index: node.z_index,
@@ -323,10 +345,15 @@ impl LayoutTree {
             LayoutElement::HorizontalBox => {
                 self.layout_horizontal(child_nodes, rect, children, placements)
             }
-            LayoutElement::VerticalBox | LayoutElement::ScrollView | LayoutElement::ListView => {
-                self.layout_vertical(child_nodes, rect, children, placements)
+            LayoutElement::VerticalBox => {
+                self.layout_vertical(child_nodes, rect, children, placements, false)
             }
-            LayoutElement::Window => self.layout_vertical(child_nodes, rect, children, placements),
+            LayoutElement::ScrollView | LayoutElement::ListView => {
+                self.layout_vertical(child_nodes, rect, children, placements, true)
+            }
+            LayoutElement::Window => {
+                self.layout_vertical(child_nodes, rect, children, placements, false)
+            }
             LayoutElement::Rectangle
             | LayoutElement::Text
             | LayoutElement::Stretch
@@ -341,6 +368,46 @@ impl LayoutTree {
             | LayoutElement::Image
             | LayoutElement::TouchArea
             | LayoutElement::Path => {}
+        }
+    }
+
+    fn apply_scroll_layout(&self, placements: &mut [LayoutPlacement]) {
+        let by_id: HashMap<&str, &LayoutNode> = self
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node))
+            .collect();
+        let rects: HashMap<String, LayoutRect> = placements
+            .iter()
+            .map(|placement| (placement.id.clone(), placement.rect))
+            .collect();
+        for placement in placements.iter_mut() {
+            let mut current = by_id
+                .get(placement.id.as_str())
+                .and_then(|node| node.parent.as_deref());
+            let mut clip = None;
+            let mut offset = 0.0;
+            while let Some(parent_id) = current {
+                let Some(parent) = by_id.get(parent_id) else {
+                    break;
+                };
+                if matches!(
+                    parent.element,
+                    LayoutElement::ScrollView | LayoutElement::ListView
+                ) {
+                    if let Some(viewport) = rects.get(parent_id).copied() {
+                        clip = clip
+                            .and_then(|value: LayoutRect| value.intersection(viewport))
+                            .or(Some(viewport));
+                    }
+                    offset += parent.properties.scroll_offset.unwrap_or(0.0).max(0.0);
+                }
+                current = parent.parent.as_deref();
+            }
+            if offset != 0.0 {
+                placement.rect.top -= offset;
+            }
+            placement.clip = clip;
         }
     }
 
@@ -426,6 +493,7 @@ impl LayoutTree {
         rect: LayoutRect,
         children: &HashMap<&str, Vec<&'a LayoutNode>>,
         placements: &mut Vec<LayoutPlacement>,
+        overflow: bool,
     ) {
         // Keep full-surface background layers out of vertical flow as well.
         for node in nodes {
@@ -472,7 +540,11 @@ impl LayoutTree {
                 left: rect.left,
                 top,
                 width,
-                height: height.min((rect.top + rect.height - top).max(0.0)),
+                height: if overflow {
+                    height
+                } else {
+                    height.min((rect.top + rect.height - top).max(0.0))
+                },
             };
             self.layout_node(node, child_rect, children, placements);
             top += height;
@@ -551,6 +623,31 @@ mod tests {
             .unwrap();
         assert_eq!(spacer.rect.top, 40.0);
         assert_eq!(spacer.rect.height, 140.0);
+    }
+
+    #[test]
+    fn scroll_view_overflow_clips_and_applies_offset() {
+        let mut scroll = node("scroll", "root", 0, LayoutElement::ScrollView);
+        scroll.preferred_width = Some(20.0);
+        scroll.preferred_height = Some(4.0);
+        scroll.interactive = true;
+        scroll.properties.content_height = Some(12.0);
+        scroll.properties.scroll_offset = Some(2.0);
+        let mut first = node("first", "scroll", 0, LayoutElement::Text);
+        first.preferred_height = Some(4.0);
+        let mut second = node("second", "scroll", 1, LayoutElement::Text);
+        second.preferred_height = Some(4.0);
+        let tree =
+            LayoutTree::new(vec![LayoutNode::window("root"), scroll, first, second]).unwrap();
+        let snapshot = tree.layout((20, 10));
+        let second = snapshot
+            .placements
+            .iter()
+            .find(|item| item.id == "second")
+            .unwrap();
+        assert_eq!(second.rect.top, 2.0);
+        assert_eq!(second.clip.unwrap().height, 4.0);
+        assert!(snapshot.hit_test(2.0, 7.0).is_none());
     }
 
     #[test]
