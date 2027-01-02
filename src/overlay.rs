@@ -3041,6 +3041,10 @@ fn render_wasm_video_overlay(channel: u8, frame: &mut YuvFrame) -> bool {
                 event.raw_x,
                 event.raw_y
             );
+            // Hit-test and normalize against the last committed layout before invoking the guest
+            // callback. A callback may emit a replacement tree; routing a queued DOWN/MOVE/UP
+            // sequence against that post-callback tree makes delivery timing-dependent.
+            state.engine.dispatch_pointer(&event);
             if let Err(err) = state.script.on_pointer(&event) {
                 warn!(
                     "overlay: {} video WASM pointer handler failed on ch {:#04x}: {:#}",
@@ -3057,7 +3061,6 @@ fn render_wasm_video_overlay(channel: u8, frame: &mut YuvFrame) -> bool {
                 }
                 return false;
             }
-            state.engine.dispatch_pointer(&event);
             for widget_event in state.engine.drain_widget_events() {
                 debug!(
                     "overlay: WASM widget-event target={} channel={:#04x} id={} event={} value={} checked={}",

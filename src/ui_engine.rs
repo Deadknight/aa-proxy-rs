@@ -161,6 +161,10 @@ struct DualWasmRenderState {
     renderer_error: Option<String>,
     #[cfg(feature = "wasm-ui-state")]
     renderer: Option<crate::renderer_wasm::RendererWasm>,
+    #[cfg(feature = "wasm-ui-state")]
+    component_frame: Option<crate::renderer_wasm::RendererFrame>,
+    #[cfg(feature = "wasm-ui-state")]
+    component_state_key: Option<u64>,
 }
 
 impl DualWasmRenderState {
@@ -238,6 +242,10 @@ impl DualWasmRenderState {
             renderer_error,
             #[cfg(feature = "wasm-ui-state")]
             renderer,
+            #[cfg(feature = "wasm-ui-state")]
+            component_frame: None,
+            #[cfg(feature = "wasm-ui-state")]
+            component_state_key: None,
         })
     }
 
@@ -470,7 +478,11 @@ fn minimal_transport_commands(
                 commands.push(DrawCommand::SpinBox {
                     rect,
                     text,
-                    value: placement.properties.value.unwrap_or(0.0),
+                    value: placement
+                        .properties
+                        .value
+                        .or_else(|| placement.properties.current_index.map(|index| index as f32))
+                        .unwrap_or(0.0),
                     minimum: placement.properties.minimum.unwrap_or(0.0),
                     maximum: placement.properties.maximum.unwrap_or(100.0),
                     step: placement.properties.step.unwrap_or(1.0),
@@ -736,6 +748,17 @@ impl WasmUiEngine {
         }
         #[cfg(feature = "wasm-ui-state")]
         if self.transport.renderer.is_some() {
+            if self.transport.component_state_key == Some(state_key) {
+                if let Some(frame) = self.transport.component_frame.as_ref() {
+                    return Some(f(RenderedFrame {
+                        width: frame.width,
+                        height: frame.height,
+                        dirty: frame.dirty,
+                        bytes: &frame.bytes,
+                        stride: frame.stride,
+                    }));
+                }
+            }
             match self.transport.render_component(state_key, &commands, dirty) {
                 Ok(frame) if renderer_frame_has_output(&frame, &commands) => {
                     if !self.render_frame_logged {
@@ -755,6 +778,13 @@ impl WasmUiEngine {
                         );
                         self.render_frame_logged = true;
                     }
+                    self.transport.component_state_key = Some(state_key);
+                    self.transport.component_frame = Some(frame);
+                    let frame = self
+                        .transport
+                        .component_frame
+                        .as_ref()
+                        .expect("cached component frame");
                     return Some(f(RenderedFrame {
                         width: frame.width,
                         height: frame.height,
@@ -783,6 +813,8 @@ impl WasmUiEngine {
                     );
                     self.transport.renderer_error = Some(error);
                     self.transport.renderer = None;
+                    self.transport.component_frame = None;
+                    self.transport.component_state_key = None;
                     self.render_path = RenderPath::DualWasmMinimal;
                 }
                 Err(error) => {
@@ -799,6 +831,8 @@ impl WasmUiEngine {
                     );
                     self.transport.renderer_error = Some(error);
                     self.transport.renderer = None;
+                    self.transport.component_frame = None;
+                    self.transport.component_state_key = None;
                     self.render_path = RenderPath::DualWasmMinimal;
                 }
             }
@@ -1030,7 +1064,7 @@ impl WasmUiEngine {
                         let count = placement.properties.items.len() as i32;
                         let current = placement.properties.current_index.unwrap_or(0);
                         (
-                            "changed",
+                            "selected",
                             if count > 0 {
                                 ((current + 1).rem_euclid(count)) as f32
                             } else {
@@ -1047,8 +1081,14 @@ impl WasmUiEngine {
                             .unwrap_or(1.0)
                             .abs()
                             .max(f32::EPSILON);
-                        let current = placement.properties.value.unwrap_or(minimum);
-                        ("changed", (current + step).clamp(minimum, maximum))
+                        let current = placement
+                            .properties
+                            .value
+                            .or_else(|| {
+                                placement.properties.current_index.map(|index| index as f32)
+                            })
+                            .unwrap_or(minimum);
+                        ("edited", (current + step).clamp(minimum, maximum))
                     }
                     crate::ui_layout::LayoutElement::Slider => {
                         ("changed", self.pointer_current_value.get())
@@ -1340,6 +1380,132 @@ mod tests {
             assert!(!state.completed_click(UiPointerAction::Move));
             assert!(state.completed_click(UiPointerAction::Up));
             assert_eq!(state.count(), expected);
+        }
+    }
+
+    #[test]
+    fn widget_event_names_and_spin_state_match_guest_contract() {
+        let mut engine = WasmUiEngine::new(32, 16).expect("create engine");
+        let layout = LayoutTree::new(vec![
+            LayoutNode::window("root"),
+            LayoutNode {
+                id: "combo".into(),
+                parent: Some("root".into()),
+                order: 0,
+                element: LayoutElement::ComboBox,
+                preferred_width: Some(16.0),
+                preferred_height: Some(8.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 1,
+                text: None,
+                properties: crate::ui_layout::LayoutProperties {
+                    items: vec!["One".into(), "Two".into()],
+                    current_index: Some(0),
+                    ..Default::default()
+                },
+            },
+            LayoutNode {
+                id: "spin".into(),
+                parent: Some("root".into()),
+                order: 1,
+                element: LayoutElement::SpinBox,
+                preferred_width: Some(16.0),
+                preferred_height: Some(8.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 1,
+                text: None,
+                properties: crate::ui_layout::LayoutProperties {
+                    minimum: Some(0.0),
+                    maximum: Some(10.0),
+                    step: Some(1.0),
+                    current_index: Some(1),
+                    ..Default::default()
+                },
+            },
+        ])
+        .expect("valid widget layout");
+        engine.set_layout(&layout, (32, 16));
+        let event = |x, y| UiPointerEvent {
+            x,
+            y,
+            action: UiPointerAction::Down,
+            panel_x: x,
+            panel_y: y,
+            raw_x: x as i32,
+            raw_y: y as i32,
+            display_x: x as u32,
+            display_y: y as u32,
+        };
+        engine.dispatch_pointer(&event(4.0, 4.0));
+        engine.dispatch_pointer(&UiPointerEvent {
+            action: UiPointerAction::Up,
+            ..event(4.0, 4.0)
+        });
+        engine.dispatch_pointer(&event(4.0, 12.0));
+        engine.dispatch_pointer(&UiPointerEvent {
+            action: UiPointerAction::Up,
+            ..event(4.0, 12.0)
+        });
+        let events = engine.drain_widget_events();
+        assert!(events
+            .iter()
+            .any(|event| event.id == "combo" && event.event == "selected" && event.value == 1.0));
+        assert!(events
+            .iter()
+            .any(|event| event.id == "spin" && event.event == "edited" && event.value == 2.0));
+    }
+
+    #[test]
+    fn focused_text_field_routes_keyboard_input_across_frames() {
+        let mut engine = WasmUiEngine::new(64, 160).expect("create engine");
+        let layout = LayoutTree::new(vec![
+            LayoutNode::window("root"),
+            LayoutNode {
+                id: "field".into(),
+                parent: Some("root".into()),
+                order: 0,
+                element: LayoutElement::LineEdit,
+                preferred_width: Some(64.0),
+                preferred_height: Some(32.0),
+                horizontal_stretch: 0.0,
+                vertical_stretch: 0.0,
+                interactive: true,
+                z_index: 1,
+                text: Some(String::new()),
+                properties: crate::ui_layout::LayoutProperties {
+                    focused: Some(true),
+                    caret: Some(0),
+                    ..Default::default()
+                },
+            },
+        ])
+        .expect("valid text field layout");
+        engine.set_layout(&layout, (64, 160));
+        let keyboard_event = |x, action| UiPointerEvent {
+            x,
+            y: 120.0,
+            action,
+            panel_x: x,
+            panel_y: 120.0,
+            raw_x: x as i32,
+            raw_y: 120,
+            display_x: x as u32,
+            display_y: 120,
+        };
+        engine.dispatch_pointer(&keyboard_event(32.0, UiPointerAction::Down));
+        engine.dispatch_pointer(&keyboard_event(32.0, UiPointerAction::Up));
+        assert!(engine
+            .drain_widget_events()
+            .iter()
+            .any(|event| event.id == "field" && event.event == "text-input" && event.text == "a"));
+        for _ in 0..3 {
+            assert!(engine
+                .with_rendered_frame(|frame| frame.rgba(0, 64)[3] > 0)
+                .is_some());
         }
     }
 

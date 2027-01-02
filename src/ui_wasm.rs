@@ -41,7 +41,9 @@ use bindings::aa_proxy::slint_wasm_test::ui_state::{
 };
 use bindings::UiScript;
 
-const MAX_UPDATES_PER_CALL: usize = 64;
+// Layout submission is one update per node. Keep the guest bounded while allowing the
+// production gallery and equivalent real-world trees to arrive in one lifecycle callback.
+const MAX_UPDATES_PER_CALL: usize = 256;
 const FUEL_PER_CALL: u64 = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -846,10 +848,10 @@ mod tests {
         );
         assert_eq!(adapter.applied_updates(), 6);
 
-        for _ in 0..100 {
+        for _ in 0..300 {
             adapter.apply(StateUpdate::SetSpeed(Some(1.0)));
         }
-        assert_eq!(adapter.applied_updates(), 64);
+        assert_eq!(adapter.applied_updates(), 256);
     }
 
     #[test]

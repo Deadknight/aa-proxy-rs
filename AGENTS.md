@@ -43,12 +43,12 @@ A change that is small and works well on one setup can break another one. Keep t
 - Start or restart Android Auto's head-unit server from the Android Auto Settings overflow menu:
   open the three-dot menu, choose `Stop head unit server`, wait 4 seconds, reopen the menu,
   choose `Start head unit server`, and wait 4 seconds.
-- If the emulator is missing, start the `Pixel_7_API_35` AVD and wait for
+- If the emulator is missing, start the `first-phone-emulator` AVD and wait for
   `sys.boot_completed=1`.
 - For the one-time DHU port forward, run:
-  `adb -s emulator-5554 forward tcp:5278 tcp:5277`.
-- Start DHU only from `/Users/edo/Library/Android/sdk/extras/google/auto`:
-  `./desktop-head-unit --adb 192.168.1.166:5277 --config default.ini`.
+  `<ANDROID_SDK>/platform-tools/adb -s <EMULATOR_SERIAL> forward tcp:<LOCAL_HU_PORT> tcp:<EMULATOR_HU_PORT>`.
+- Start DHU only from `<ANDROID_SDK>/extras/google/auto`:
+ `./desktop-head-unit --adb <PI_HOST>:<DHU_PORT> --config default.ini`.
 - Use DHU's built-in commands, not host GUI clicks:
   `sleep 10`, `screenshot <file>.png`, and `tap <x> <y>`.
 - A TCP `connected` line is not sufficient. Consider DHU connected only when a screenshot
@@ -57,12 +57,21 @@ A change that is small and works well on one setup can break another one. Keep t
   first failed launch, close DHU and launch the exact command one more time before
   escalating or changing the AA/renderer state.
 - If DHU still has no video after the head-unit server restart, reset aa-proxy before retrying:
-  `ssh root@192.168.1.166 'killall aa; rm -f /var/run/aa.pid; /etc/init.d/S93aa-proxy-rs start'`.
+ `ssh root@<PI_HOST> 'killall aa; rm -f /var/run/aa.pid; /etc/init.d/S93aa-proxy-rs start'`.
 - Direct-MD test chain must remain:
-  Mac `TCP:5279` (socat) -> `127.0.0.1:5278` -> ADB forward -> emulator `5277`;
-  do not open a second socat when `5279` is already listening.
+ Mac `TCP:<MD_FORWARD_PORT>` (socat) -> `127.0.0.1:<LOCAL_HU_PORT>` -> ADB forward
+  -> emulator `<EMULATOR_HU_PORT>`; do not open a second socat when the forward port is listening.
+- The required socat reminder is:
+  `socat -d -d TCP-LISTEN:<MD_FORWARD_PORT>,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:<LOCAL_HU_PORT>`.
+  This is a reminder only; workers must not start socat automatically. If the port is already
+  listening, do not start a second instance.
 - Workers must report/escalate to the coordinator after this full recovery sequence if DHU still
   cannot produce a valid UI screenshot; do not silently mark DHU validation complete.
+- Worker test discipline: use the absolute ADB path
+ `<ANDROID_SDK>/platform-tools/adb`; never use the repository's `adb` notes
+  file or an unapproved wrapper script. Do not wait indefinitely for a terminal to become idle.
+  Use bounded waits (4 seconds between state changes, 10 seconds before a DHU screenshot), the
+  exact DHU command above, and the first-failure/second-launch retry before escalation.
 
 ## Code style
 
